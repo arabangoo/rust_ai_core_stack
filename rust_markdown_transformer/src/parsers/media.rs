@@ -4,6 +4,9 @@
 //! [`ImageData::Base64`](crate::ir::ImageData) 로 만들 때 공유한다.
 //! 외부 의존성 없이(zero-dep) base64 인코딩과 확장자 → MIME 매핑만 제공한다.
 
+// 공용 도우미라 켜진 포맷 조합에 따라 일부가 쓰이지 않는다.
+#![allow(dead_code)]
+
 /// 바이트열을 표준 base64(RFC 4648, padding 포함) 문자열로 인코딩.
 pub fn base64_encode(bytes: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -35,6 +38,24 @@ pub fn mime_from_path(path: &str) -> &'static str {
         "emf" => "image/emf",
         "wmf" => "image/wmf",
         _ => "application/octet-stream",
+    }
+}
+
+/// 확장자로 알 수 없을 때 매직 바이트로 이미지 MIME 추정.
+#[allow(dead_code)]
+pub fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "application/octet-stream"
     }
 }
 

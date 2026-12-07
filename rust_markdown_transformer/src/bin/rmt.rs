@@ -1,4 +1,4 @@
-//! `rmt` — rust_markdown_transformer CLI (README §10).
+//! `rmt` — rust_markdown_transformer CLI (README §9).
 //!
 //! ```text
 //! rmt convert ./report.docx -o ./report.md      # 단일 파일
@@ -8,16 +8,23 @@
 //! ```
 //!
 //! `cargo build --release --features cli` 로 빌드된다 (clap + rayon, feature = "cli").
+//!
+//! 안전 규칙: 출력이 입력 파일과 같으면 언제나 거부한다. `batch` 는 변환 전에 출력 경로 충돌
+//! (`a.docx` 와 `a.pdf` → `a.md`)과 기존 파일을 검사해 기본으로 거부하고, 파일은 임시 이름에 쓴 뒤
+//! 바꿔 놓는다. 디렉터리 심볼릭 링크는 따라가지 않고, 입력 안에 있는 출력 디렉터리는 다시 모으지 않는다.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use rust_markdown_transformer::{MarkdownRenderer, ParserRegistry, SemanticChunker};
+use rust_markdown_transformer::{
+    Document, ImageMode, MarkdownRenderer, ParseOptions, ParserRegistry, RenderOptions, SemanticChunker,
+};
 
 #[derive(Parser)]
-#[command(name = "rmt", version, about = "문서 → 벡터 DB 친화적 Markdown 변환기")]
+#[command(name = "rmt", version, about = "Document → vector-DB friendly Markdown converter")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -25,42 +32,57 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 단일 파일을 Markdown 으로 변환 (입력 생략/`-` 시 stdin, 출력 생략 시 stdout).
+    /// Convert one file (stdin if input is omitted or `-`, stdout if output is omitted).
     Convert {
-        /// 입력 파일 경로 (생략 또는 `-` 면 stdin).
         input: Option<PathBuf>,
-        /// 출력 파일 (생략 시 stdout).
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// 확장자 강제/stdin 포맷 힌트 (예: `--from pdf`).
+        /// Format hint for stdin or an unknown extension (e.g. `--from pdf`).
         #[arg(long)]
         from: Option<String>,
+        /// embed | placeholder | omit
+        #[arg(long, default_value = "embed")]
+        images: ImageMode,
+        /// Keep hidden content (HTML hidden elements, hidden sheets).
+        #[arg(long)]
+        include_hidden: bool,
     },
-    /// 디렉토리 내 지원 파일 전부를 Markdown 으로 일괄 변환 (병렬).
+    /// Convert every supported file under a directory (parallel).
     Batch {
-        /// 입력 디렉토리.
         input: PathBuf,
-        /// 출력 디렉토리.
         #[arg(short, long)]
         output: PathBuf,
-        /// 워커 스레드 수 (0 = 자동).
+        /// Worker threads (0 = auto).
         #[arg(long, default_value_t = 0)]
         parallel: usize,
+        /// Replace existing output files (input files are never overwritten).
+        #[arg(long)]
+        overwrite: bool,
+        /// Name outputs `report.docx.md` instead of `report.md` (avoids collisions).
+        #[arg(long)]
+        keep_ext: bool,
+        #[arg(long, default_value = "embed")]
+        images: ImageMode,
+        #[arg(long)]
+        include_hidden: bool,
     },
-    /// 파일을 IR 로 파싱 후 Semantic Chunking → JSONL 출력.
+    /// Parse → semantic chunking → JSONL.
     Chunk {
-        /// 입력 파일 경로.
         input: PathBuf,
-        /// 청크당 최대 토큰.
         #[arg(long, default_value_t = 512)]
         max_tokens: usize,
-        /// 인접 청크 겹침 토큰.
         #[arg(long, default_value_t = 64)]
         overlap: usize,
-        /// 분할 헤딩 레벨 (쉼표 구분, 예: `1,2`).
+        /// Heading levels to split on (comma separated).
         #[arg(long, value_delimiter = ',', default_value = "1,2")]
         heading_levels: Vec<u8>,
-        /// 출력 파일 (생략 시 stdout).
+        /// Add an `embedding_text` with the heading path prepended.
+        #[arg(long)]
+        heading_context: bool,
+        #[arg(long, default_value = "placeholder")]
+        images: ImageMode,
+        #[arg(long)]
+        include_hidden: bool,
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -69,10 +91,15 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Convert { input, output, from } => cmd_convert(input, output, from),
-        Command::Batch { input, output, parallel } => cmd_batch(input, output, parallel),
-        Command::Chunk { input, max_tokens, overlap, heading_levels, output } => {
-            cmd_chunk(input, max_tokens, overlap, heading_levels, output)
+        Command::Convert { input, output, from, images, include_hidden } => {
+            cmd_convert(input, output, from, images, include_hidden)
+        }
+        Command::Batch { input, output, parallel, overwrite, keep_ext, images, include_hidden } => {
+            cmd_batch(input, output, parallel, overwrite, keep_ext, images, include_hidden)
+        }
+        Command::Chunk { input, max_tokens, overlap, heading_levels, heading_context, images, include_hidden, output } => {
+            let chunker = SemanticChunker { max_tokens, overlap_tokens: overlap, heading_levels, heading_context, images };
+            cmd_chunk(input, chunker, include_hidden, output)
         }
     };
     match result {
@@ -86,127 +113,231 @@ fn main() -> ExitCode {
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
-fn cmd_convert(input: Option<PathBuf>, output: Option<PathBuf>, from: Option<String>) -> CliResult {
-    let registry = ParserRegistry::with_defaults();
-
-    let is_stdin = input.is_none() || matches!(&input, Some(p) if p.as_os_str() == "-");
-    let md = if is_stdin {
-        let mut buf = Vec::new();
-        std::io::stdin().read_to_end(&mut buf)?;
-        let doc = registry.parse_reader(&mut buf.as_slice(), "stdin", from.as_deref())?;
-        MarkdownRenderer::render(&doc)
-    } else {
-        registry.convert_to_markdown(input.as_ref().unwrap())?
-    };
-
-    write_out(output.as_deref(), md.as_bytes())
+fn registry(images: ImageMode, include_hidden: bool) -> ParserRegistry {
+    ParserRegistry::with_options(ParseOptions {
+        extract_images: images != ImageMode::Omit,
+        include_hidden,
+        ..ParseOptions::default()
+    })
 }
 
-fn cmd_batch(input: PathBuf, output: PathBuf, parallel: usize) -> CliResult {
+fn report(path: &str, doc: &Document) {
+    for d in &doc.diagnostics {
+        match d.page {
+            Some(p) => eprintln!("rmt: {path}: [{}] page {p}: {}", d.code, d.message),
+            None => eprintln!("rmt: {path}: [{}] {}", d.code, d.message),
+        }
+    }
+}
+
+fn cmd_convert(
+    input: Option<PathBuf>,
+    output: Option<PathBuf>,
+    from: Option<String>,
+    images: ImageMode,
+    include_hidden: bool,
+) -> CliResult {
+    let reg = registry(images, include_hidden);
+    let ropts = RenderOptions { images, frontmatter: true };
+    let is_stdin = input.is_none() || matches!(&input, Some(p) if p.as_os_str() == "-");
+    let (doc, name) = if is_stdin {
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf)?;
+        (reg.parse_bytes(buf, "stdin", from.as_deref())?, "stdin".to_string())
+    } else {
+        let p = input.expect("checked");
+        if let Some(o) = &output {
+            if same_file(&p, o) {
+                return Err("output path is the input file".into());
+            }
+        }
+        let doc = match &from {
+            Some(ext) => reg.parse_bytes(std::fs::read(&p)?, &p.to_string_lossy(), Some(ext))?,
+            None => reg.parse_to_ir(&p)?,
+        };
+        (doc, p.display().to_string())
+    };
+    report(&name, &doc);
+    let md = MarkdownRenderer::render_with(&doc, &ropts);
+    match output {
+        Some(path) => write_atomic(&path, md.as_bytes()),
+        None => {
+            std::io::stdout().write_all(md.as_bytes())?;
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_batch(
+    input: PathBuf,
+    output: PathBuf,
+    parallel: usize,
+    overwrite: bool,
+    keep_ext: bool,
+    images: ImageMode,
+    include_hidden: bool,
+) -> CliResult {
     use rayon::prelude::*;
 
     if parallel > 0 {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(parallel)
-            .build_global()
-            .ok();
+        rayon::ThreadPoolBuilder::new().num_threads(parallel).build_global().ok();
     }
+    let reg = registry(images, include_hidden);
+    let input_abs = std::fs::canonicalize(&input)?;
+    std::fs::create_dir_all(&output)?;
+    let output_abs = std::fs::canonicalize(&output)?;
 
-    let registry = ParserRegistry::with_defaults();
     let mut files = Vec::new();
-    collect_files(&input, &registry, &mut files)?;
-
+    collect_files(&input_abs, &output_abs, &reg, &mut files)?;
     if files.is_empty() {
         eprintln!("rmt: no supported files under {}", input.display());
         return Ok(());
     }
-    eprintln!("rmt: converting {} file(s)...", files.len());
 
-    let results: Vec<(PathBuf, Result<(), String>)> = files
+    // 출력 경로 계획 + 충돌·덮어쓰기 검사 (아무것도 쓰기 전에).
+    let mut plan: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut seen: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut problems: Vec<String> = Vec::new();
+    let inputs: std::collections::HashSet<PathBuf> = files.iter().cloned().collect();
+    for f in &files {
+        let rel = f.strip_prefix(&input_abs).unwrap_or(f);
+        let mut out = output_abs.join(rel);
+        if keep_ext {
+            let name = out.file_name().map(|n| format!("{}.md", n.to_string_lossy())).unwrap_or_default();
+            out.set_file_name(name);
+        } else {
+            out.set_extension("md");
+        }
+        if let Some(prev) = seen.insert(out.clone(), f.clone()) {
+            problems.push(format!("{} and {} both map to {} (use --keep-ext)", prev.display(), f.display(), out.display()));
+        }
+        if inputs.contains(&out) {
+            problems.push(format!("{} would overwrite an input file", out.display()));
+        } else if out.exists() && !overwrite {
+            problems.push(format!("{} already exists (use --overwrite)", out.display()));
+        }
+        plan.push((f.clone(), out));
+    }
+    if !problems.is_empty() {
+        for p in &problems {
+            eprintln!("rmt: {p}");
+        }
+        return Err(format!("{} output path problem(s); nothing was written", problems.len()).into());
+    }
+    eprintln!("rmt: converting {} file(s)...", plan.len());
+
+    let ropts = RenderOptions { images, frontmatter: true };
+    let results: Vec<(PathBuf, Result<usize, String>)> = plan
         .par_iter()
-        .map(|path| {
-            let r = (|| -> CliResult {
-                let md = registry.convert_to_markdown(path)?;
-                let rel = path.strip_prefix(&input).unwrap_or(path);
-                let mut out_path = output.join(rel);
-                out_path.set_extension("md");
-                if let Some(parent) = out_path.parent() {
+        .map(|(src, dst)| {
+            let r = (|| -> Result<usize, Box<dyn std::error::Error>> {
+                let doc = reg.parse_to_ir(src)?;
+                let md = MarkdownRenderer::render_with(&doc, &ropts);
+                if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&out_path, md)?;
-                Ok(())
+                write_atomic(dst, md.as_bytes())?;
+                Ok(doc.diagnostics.len())
             })();
-            (path.clone(), r.map_err(|e| e.to_string()))
+            (src.clone(), r.map_err(|e| e.to_string()))
         })
         .collect();
 
-    let mut ok = 0usize;
-    let mut failed = 0usize;
+    let (mut ok, mut failed, mut diag) = (0usize, 0usize, 0usize);
     for (path, r) in &results {
         match r {
-            Ok(()) => ok += 1,
+            Ok(n) => {
+                ok += 1;
+                diag += n;
+            }
             Err(e) => {
                 failed += 1;
                 eprintln!("  FAILED {}: {e}", path.display());
             }
         }
     }
-    eprintln!("rmt: done — {ok} ok, {failed} failed");
+    eprintln!("rmt: done — {ok} ok, {failed} failed, {diag} diagnostic(s) (see `rmt convert` per file)");
     if failed > 0 {
         return Err(format!("{failed} file(s) failed").into());
     }
     Ok(())
 }
 
-fn cmd_chunk(
-    input: PathBuf,
-    max_tokens: usize,
-    overlap: usize,
-    heading_levels: Vec<u8>,
-    output: Option<PathBuf>,
-) -> CliResult {
-    let registry = ParserRegistry::with_defaults();
-    let doc = registry.parse_to_ir(&input)?;
-    let chunker = SemanticChunker { max_tokens, overlap_tokens: overlap, heading_levels };
-    let chunks = chunker.chunk(&doc);
-
+fn cmd_chunk(input: PathBuf, chunker: SemanticChunker, include_hidden: bool, output: Option<PathBuf>) -> CliResult {
+    chunker.validate()?;
+    let reg = registry(chunker.images, include_hidden);
+    let doc = reg.parse_to_ir(&input)?;
+    report(&input.display().to_string(), &doc);
+    let chunks = chunker.chunk(&doc)?;
     let mut out = String::new();
     for chunk in &chunks {
         out.push_str(&serde_json::to_string(chunk)?);
         out.push('\n');
     }
-    write_out(output.as_deref(), out.as_bytes())?;
+    match output {
+        Some(p) => {
+            if same_file(&input, &p) {
+                return Err("output path is the input file".into());
+            }
+            write_atomic(&p, out.as_bytes())?;
+        }
+        None => std::io::stdout().write_all(out.as_bytes())?,
+    }
     eprintln!("rmt: {} chunk(s)", chunks.len());
     Ok(())
 }
 
 // ── 헬퍼 ─────────────────────────────────────────────────────
 
-fn write_out(output: Option<&Path>, bytes: &[u8]) -> CliResult {
-    match output {
-        Some(path) => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
-            std::fs::write(path, bytes)?;
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// 같은 디렉터리의 임시 파일에 쓴 뒤 이름을 바꾼다 (중간에 실패해도 기존 파일이 반쯤 덮이지 않는다).
+fn write_atomic(path: &Path, bytes: &[u8]) -> CliResult {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
         }
-        None => {
-            std::io::stdout().write_all(bytes)?;
-        }
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "out".into());
+    let tmp = path.with_file_name(format!(".{name}.rmt-tmp-{}", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     Ok(())
 }
 
-/// 디렉토리를 재귀 순회하며 지원되는 파일을 수집.
-fn collect_files(dir: &Path, registry: &ParserRegistry, out: &mut Vec<PathBuf>) -> CliResult {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+/// 디렉터리를 재귀 순회하며 지원 파일을 모은다. 심볼릭 링크는 따라가지 않고 출력 디렉터리는 건너뛴다.
+fn collect_files(dir: &Path, skip: &Path, reg: &ParserRegistry, out: &mut Vec<PathBuf>) -> CliResult {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.path());
+    for entry in entries {
         let path = entry.path();
-        if path.is_dir() {
-            collect_files(&path, registry, out)?;
-        } else if registry.is_supported(&path) {
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if path == skip {
+                continue;
+            }
+            collect_files(&path, skip, reg, out)?;
+        } else if ft.is_file() && reg.is_supported(&path) {
+            // 이전 실행이 남긴 임시 파일은 건너뛴다.
+            if path.file_name().is_some_and(|n| n.to_string_lossy().contains(".rmt-tmp-")) {
+                continue;
+            }
             out.push(path);
         }
     }

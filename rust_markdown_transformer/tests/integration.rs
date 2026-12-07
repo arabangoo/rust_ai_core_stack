@@ -15,8 +15,7 @@ fn build_zip(entries: &[(&str, &str)]) -> Vec<u8> {
     let mut buf = Vec::new();
     {
         let mut zip = zip::ZipWriter::new(Cursor::new(&mut buf));
-        let opts: zip::write::FileOptions<'_, ()> =
-            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (name, content) in entries {
             zip.start_file(*name, opts).unwrap();
             zip.write_all(content.as_bytes()).unwrap();
@@ -94,7 +93,7 @@ fn html_to_markdown() {
         </body></html>"#;
     let md = convert(src.as_bytes().to_vec(), "html", "page.html");
 
-    assert!(md.contains("title: Doc Title"));
+    assert!(md.contains("title: \"Doc Title\""));
     assert!(md.contains("# Heading One"));
     assert!(md.contains("**bold**"));
     assert!(md.contains("[link](https://e.com)"));
@@ -139,8 +138,8 @@ fn docx_basic() {
     ]);
 
     let md = convert(zip, "docx", "r.docx");
-    assert!(md.contains("title: My Report"), "core title:\n{md}");
-    assert!(md.contains("author: Jane"));
+    assert!(md.contains("title: \"My Report\""), "core title:\n{md}");
+    assert!(md.contains("author: \"Jane\""));
     assert!(md.contains("# Report"));
     assert!(md.contains("## Sub"));
     assert!(md.contains("Hello **world**"), "bold run:\n{md}");
@@ -280,7 +279,7 @@ fn hwpx_basic() {
     ]);
 
     let md = convert(zip, "hwpx", "report.hwpx");
-    assert!(md.contains("title: 분기 보고서"), "content.hpf title:\n{md}");
+    assert!(md.contains("title: \"분기 보고서\""), "content.hpf title:\n{md}");
     assert!(md.contains("# 보고서 제목"), "Outline 1 → h1:\n{md}");
     assert!(md.contains("## 소제목"), "Outline 2 → h2:\n{md}");
     assert!(md.contains("본문 첫 단락입니다."));
@@ -336,7 +335,7 @@ fn pdf_basic() {
     let md = convert(buf, "pdf", "doc.pdf");
     assert!(md.contains("source_format: pdf"));
     assert!(md.contains("page_count: 1"), "page count from lopdf:\n{md}");
-    assert!(md.contains("title: My PDF Title"), "Info title:\n{md}");
+    assert!(md.contains("title: \"My PDF Title\""), "Info title:\n{md}");
     assert!(md.contains("Hello PDF World"), "extracted text:\n{md}");
 }
 
@@ -409,8 +408,8 @@ fn chunker_splits_on_headings() {
     doc.push(Block::Heading { level: 1, text: "Chapter 2".into() });
     doc.push(Block::Paragraph(vec![Inline::text("second chapter")]));
 
-    let chunker = SemanticChunker { max_tokens: 512, overlap_tokens: 0, heading_levels: vec![1, 2] };
-    let chunks = chunker.chunk(&doc);
+    let chunker = SemanticChunker { max_tokens: 512, overlap_tokens: 0, heading_levels: vec![1, 2], ..Default::default() };
+    let chunks = chunker.chunk(&doc).unwrap();
 
     assert!(chunks.len() >= 3, "헤딩 경계마다 분할: got {} chunks", chunks.len());
     // heading_path 가 조상 컨텍스트를 담는지.
@@ -429,7 +428,7 @@ fn chunker_token_count_nonzero() {
 
     let mut doc = Document::new(DocumentMetadata::new(SourceFormat::Markdown, "x.md"));
     doc.push(Block::Paragraph(vec![Inline::text("some content here")]));
-    let chunks = SemanticChunker::default().chunk(&doc);
+    let chunks = SemanticChunker::default().chunk(&doc).unwrap();
     assert_eq!(chunks.len(), 1);
     assert!(chunks[0].token_count > 0);
 }
@@ -634,7 +633,7 @@ fn pdf_image_extraction() {
 
     let md = convert(buf, "pdf", "pic.pdf");
     assert!(
-        md.contains("![image-") && md.contains("data:image/jpeg;base64,"),
+        md.contains("![page 1 image 1](data:image/jpeg;base64,"),
         "pdf embedded image:\n{md}"
     );
 }

@@ -1,10 +1,20 @@
 /target
 **/*.rs.bk
-Cargo.lock
 *.pdb
+# Cargo.lock 은 0.2.0 부터 추적한다 (CLI·휠을 배포하는 저장소라 빌드를 재현할 수 있어야 한다).
 
-# Python 바인딩 빌드 산출물 (v0.2+)
+# CLI 가 쓰는 중간 임시 파일
+*.rmt-tmp-*
+
+# Python 바인딩 빌드 산출물
 __pycache__/
 *.so
 *.pyd
 .venv/
+/dist/
+
+# 에이전트·도구 작업 상태 (저장소 내용이 아니다)
+.elasticore/
+.claude/
+.codex/
+.codex-scratch/

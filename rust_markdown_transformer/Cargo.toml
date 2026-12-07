@@ -1,13 +1,26 @@
 [package]
-name        = "rust_markdown_transformer"
-version     = "0.1.1"
-edition     = "2021"
-license     = "Apache-2.0"
+name         = "rust_markdown_transformer"
+version      = "0.2.0"
+edition      = "2021"
+rust-version = "1.89"
+license      = "Apache-2.0"
 description  = "Deterministic, structure-preserving document → Markdown converter for vector DB / RAG ingestion."
 repository   = "https://github.com/arabangoo/rust_markdown_transformer"
 readme       = "README.md"
 keywords     = ["markdown", "rag", "docx", "parser", "vector-db"]
 categories   = ["text-processing", "parser-implementations"]
+# Whitelist of files that go into `cargo package` and the maturin sdist.
+# Anything else in the working tree (scratch folders, images, agent state) stays out.
+include = [
+    "/src/**/*.rs",
+    "/tests/**/*.rs",
+    "/examples/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/pyproject.toml",
+    "/README.md",
+    "/LICENSE",
+]
 
 # ── 독립성 원칙(§1-4): default 와 pure-rust 그룹은 zero FFI / zero subprocess ──
 # ── FFI 가 필요한 기능(pdfium, tesseract)은 사용자가 명시 opt-in 한 경우만 활성화 ──
@@ -26,13 +39,13 @@ pptx     = ["dep:zip", "dep:quick-xml"]
 xlsx     = ["dep:calamine"]
 hwpx     = ["dep:zip", "dep:quick-xml"]      # 한컴 OWPML (ZIP+XML), pure Rust
 pdf      = ["dep:lopdf", "dep:pdf-extract"]  # pure Rust PDF (텍스트=pdf-extract, 메타=lopdf)
-html     = ["dep:scraper"]
+html     = ["dep:scraper", "dep:encoding_rs"]
 markdown = ["dep:pulldown-cmark"]
 
 # CLI 바이너리 (rmt) — 라이브러리 소비자에겐 새지 않도록 opt-in. `cargo build --features cli`
 cli      = ["dep:clap", "dep:rayon"]
 
-# Python 바인딩 (cdylib) — `maturin develop --features python` (README §9)
+# Python 바인딩 (cdylib) — `maturin develop --features python` (README §10)
 python   = ["dep:pyo3"]
 
 [dependencies]
@@ -40,22 +53,25 @@ thiserror  = "2"
 chrono     = { version = "0.4", features = ["serde"] }
 serde      = { version = "1", features = ["derive"] }
 serde_json = "1"
+unicode-segmentation = "1.13"
 
 # pure Rust building blocks (FFI 없음, 정적 빌드 OK)
-zip            = { version = "2",     optional = true, default-features = false, features = ["deflate"] }
-quick-xml      = { version = "0.37",  optional = true }
-calamine       = { version = "0.26",  optional = true }
-scraper        = { version = "0.21",  optional = true }
-pulldown-cmark = { version = "0.12",  optional = true, default-features = false }
-lopdf          = { version = "0.36",  optional = true }
-pdf-extract    = { version = "0.9",   optional = true }
+zip            = { version = "9.9",   optional = true, default-features = false, features = ["deflate"] }
+quick-xml      = { version = "0.42",  optional = true }
+calamine       = { version = "0.39",  optional = true, features = ["dates"] }
+scraper        = { version = "0.29",  optional = true }
+encoding_rs    = { version = "0.8.44", optional = true }
+pulldown-cmark = { version = "0.13.6", optional = true, default-features = false }
+# lopdf 는 pdf-extract 0.12 가 요구하는 0.42 계열과 같아야 한다 (pdf-extract 가 lopdf::Document 를 그대로 받는다).
+lopdf          = { version = "0.42",  optional = true }
+pdf-extract    = { version = "0.12.1", optional = true }
 
 # CLI 전용 (feature = "cli")
 clap           = { version = "4",      optional = true, features = ["derive"] }
 rayon          = { version = "1",      optional = true }
 
 # Python 바인딩 (feature = "python") — abi3 stable ABI 로 빌드해 Python 버전 forward-compatible
-pyo3           = { version = "0.24",   optional = true, features = ["extension-module", "abi3-py39"] }
+pyo3           = { version = "0.30.1", optional = true, features = ["extension-module", "abi3-py39"] }
 
 [[bin]]
 name              = "rmt"
@@ -63,5 +79,5 @@ path              = "src/bin/rmt.rs"
 required-features = ["cli"]
 
 [dev-dependencies]
-zip   = { version = "2", default-features = false, features = ["deflate"] }
-lopdf = "0.36"   # 테스트에서 결정적 PDF 픽스처 합성용
+zip   = { version = "9.9", default-features = false, features = ["deflate"] }
+lopdf = "0.42"   # 테스트에서 결정적 PDF 픽스처 합성용

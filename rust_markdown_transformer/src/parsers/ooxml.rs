@@ -1,189 +1,179 @@
-//! OOXML(Office Open XML) 공통 언패커 — README §5-1.
+//! OOXML/OWPML(ZIP + XML) 패키지 접근 — docx·pptx·hwpx 공통.
 //!
-//! DOCX/PPTX(/추후 XLSX·ODT)는 모두 `ZIP + 내부 XML` 구조다. 이 모듈은 zip 컨테이너를
-//! 한 번 풀어 엔트리들을 메모리에 적재하고, 각 포맷 파서가 필요한 XML 파트만 꺼내쓰게 한다.
-//!
-//! v0.1 은 전체 적재 방식(문서가 대체로 작다). 대용량 streaming(README §12)은 추후 과제.
+//! 0.1 은 모든 엔트리를 한 번에 메모리로 풀었다. 지금은 **필요한 파트만 그때 읽고**, 읽는 동안
+//! 실제 바이트를 세어 [`Limits`](crate::Limits) 의 엔트리 수·엔트리 크기·전체 해제량 상한을 적용한다
+//! (헤더의 선언 크기는 믿지 않는다). `extract()` 를 쓰지 않으므로 심볼릭 링크 엔트리를 디스크에 풀지 않는다.
+
+// 공용 도우미라 켜진 포맷 조합에 따라 일부가 쓰이지 않는다.
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
-#[cfg(any(feature = "docx", feature = "pptx"))]
-use quick_xml::events::Event;
-#[cfg(any(feature = "docx", feature = "pptx"))]
-use quick_xml::reader::Reader;
-
 use crate::error::ParseError;
+use crate::options::Limits;
 
-/// 풀어놓은 OOXML 패키지 — 엔트리 경로 → 바이트.
-pub struct OoxmlPackage {
-    entries: HashMap<String, Vec<u8>>,
+/// 관계(`.rels`) 한 줄.
+#[derive(Debug, Clone)]
+pub(crate) struct Rel {
+    pub target: String,
+    pub external: bool,
 }
 
-impl OoxmlPackage {
-    /// reader 에서 zip 을 읽어 모든 파일 엔트리를 메모리에 적재한다.
-    pub fn from_reader(input: &mut dyn Read, fmt: &'static str) -> Result<Self, ParseError> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        let mut zip = zip::ZipArchive::new(Cursor::new(buf))
+/// 열어 둔 ZIP 패키지.
+pub(crate) struct ZipPackage {
+    zip: zip::ZipArchive<Cursor<Vec<u8>>>,
+    /// 정규화한 이름(앞 `/` 제거, `\` → `/`) → 엔트리 인덱스.
+    index: HashMap<String, usize>,
+    names: Vec<String>,
+    limits: Limits,
+    total_read: u64,
+    fmt: &'static str,
+}
+
+impl ZipPackage {
+    pub fn open(data: Vec<u8>, fmt: &'static str, limits: Limits) -> Result<Self, ParseError> {
+        let zip = zip::ZipArchive::new(Cursor::new(data))
             .map_err(|e| ParseError::container(fmt, format!("zip open: {e}")))?;
-
-        let mut entries = HashMap::new();
-        for i in 0..zip.len() {
-            let mut f = zip
-                .by_index(i)
-                .map_err(|e| ParseError::container(fmt, format!("zip entry {i}: {e}")))?;
-            if !f.is_file() {
-                continue;
-            }
-            let name = f.name().to_string();
-            let mut data = Vec::new();
-            f.read_to_end(&mut data)
-                .map_err(|e| ParseError::container(fmt, format!("read {name}: {e}")))?;
-            entries.insert(name, data);
+        if zip.len() > limits.max_archive_entries {
+            return Err(ParseError::limit(
+                fmt,
+                format!("{} zip entries > max_archive_entries {}", zip.len(), limits.max_archive_entries),
+            ));
         }
-        Ok(OoxmlPackage { entries })
-    }
-
-    /// 엔트리 raw 바이트 (이미지 등 바이너리 파트 추출용).
-    #[allow(dead_code)]
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
-        self.entries.get(name).map(Vec::as_slice)
-    }
-
-    /// 경로가 `suffix` 로 끝나는 첫 엔트리의 바이트. HWPX 매니페스트 href 가 패키지 루트
-    /// 기준인지 Contents 기준인지 변동될 때의 폴백 해석용.
-    #[cfg(feature = "hwpx")]
-    pub fn get_by_suffix(&self, suffix: &str) -> Option<&[u8]> {
-        self.entries
-            .iter()
-            .find(|(k, _)| k.ends_with(suffix))
-            .map(|(_, v)| v.as_slice())
-    }
-
-    /// 엔트리를 UTF-8 문자열로 (OOXML 파트는 UTF-8).
-    pub fn get_str(&self, name: &str, fmt: &'static str) -> Result<Option<String>, ParseError> {
-        match self.entries.get(name) {
-            None => Ok(None),
-            Some(bytes) => {
-                let s = std::str::from_utf8(bytes)
-                    .map_err(|e| ParseError::encoding(fmt, format!("{name}: {e}")))?;
-                // UTF-8 BOM 제거 (일부 OOXML/OWPML 파트에 존재).
-                Ok(Some(s.strip_prefix('\u{feff}').unwrap_or(s).to_string()))
+        let raw: Vec<String> = zip.file_names().filter_map(Result::ok).map(|n| n.to_string()).collect();
+        let mut index = HashMap::new();
+        let mut names = Vec::new();
+        for n in raw {
+            // 인덱스는 원래 이름으로 다시 찾는다 (이름 목록 순서에 기대지 않는다).
+            let Some(i) = zip.index_for_name(&n) else { continue };
+            let norm = normalize(&n);
+            if !index.contains_key(&norm) {
+                index.insert(norm.clone(), i);
+                names.push(norm);
             }
         }
+        names.sort();
+        Ok(ZipPackage { zip, index, names, limits, total_read: 0, fmt })
     }
 
-    /// `prefix` 로 시작하고 `suffix` 로 끝나는 엔트리 경로들을 **자연 정렬**해 반환.
-    /// (예: `ppt/slides/slide`, `.xml` → slide1, slide2, … slide10 순서 보장)
-    #[cfg(any(feature = "pptx", feature = "hwpx"))]
+    pub fn has(&self, name: &str) -> bool {
+        self.index.contains_key(&normalize(name))
+    }
+
+    /// 엔트리 바이트 (없으면 `None`). 상한을 넘으면 오류.
+    pub fn read(&mut self, name: &str) -> Result<Option<Vec<u8>>, ParseError> {
+        let Some(&i) = self.index.get(&normalize(name)) else { return Ok(None) };
+        let fmt = self.fmt;
+        let mut f = self
+            .zip
+            .by_index(i)
+            .map_err(|e| ParseError::container(fmt, format!("zip entry {name}: {e}")))?;
+        if !f.is_file() {
+            return Ok(None);
+        }
+        let cap = self.limits.max_entry_bytes;
+        let mut buf = Vec::new();
+        (&mut f)
+            .take(cap.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| ParseError::container(fmt, format!("read {name}: {e}")))?;
+        if buf.len() as u64 > cap {
+            return Err(ParseError::limit(fmt, format!("entry {name} expands beyond max_entry_bytes {cap}")));
+        }
+        self.total_read += buf.len() as u64;
+        if self.total_read > self.limits.max_total_uncompressed_bytes {
+            return Err(ParseError::limit(
+                fmt,
+                format!(
+                    "uncompressed total exceeds max_total_uncompressed_bytes {}",
+                    self.limits.max_total_uncompressed_bytes
+                ),
+            ));
+        }
+        Ok(Some(buf))
+    }
+
+    /// 엔트리를 문자열로 (UTF-8, UTF-8 BOM, UTF-16 BOM 지원).
+    pub fn read_str(&mut self, name: &str) -> Result<Option<String>, ParseError> {
+        let Some(bytes) = self.read(name)? else { return Ok(None) };
+        decode_xml_bytes(&bytes, self.fmt, name).map(Some)
+    }
+
+    /// `prefix` 로 시작하고 `suffix` 로 끝나는 엔트리 이름들 (자연 정렬: slide2 < slide10).
     pub fn names_matching(&self, prefix: &str, suffix: &str) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .entries
-            .keys()
-            .filter(|k| k.starts_with(prefix) && k.ends_with(suffix))
-            .cloned()
-            .collect();
-        names.sort_by(|a, b| natural_cmp(a, b));
-        names
+        let mut v: Vec<String> =
+            self.names.iter().filter(|n| n.starts_with(prefix) && n.ends_with(suffix)).cloned().collect();
+        v.sort_by(|a, b| natural_cmp(a, b));
+        v
     }
 
-    /// 파트(`part_path`, 예 `word/document.xml` / `ppt/slides/slide1.xml`)의 관계 파일
-    /// (`<dir>/_rels/<file>.rels`)을 읽어 **relationship Id → 해석된 패키지 파트 경로** 맵 반환.
-    /// 관계 파일이 없으면 빈 맵.
-    #[cfg(any(feature = "docx", feature = "pptx"))]
-    pub fn rels_for(
-        &self,
-        part_path: &str,
-        fmt: &'static str,
-    ) -> Result<HashMap<String, String>, ParseError> {
-        let (dir, file) = match part_path.rsplit_once('/') {
+    /// 경로 해석: 정확히 있으면 그것, 아니면 `/{suffix}` 로 끝나는 엔트리 중 가장 짧고 사전순으로 앞선 것.
+    /// (HashMap 순회 순서에 기대지 않는 결정적 규칙)
+    pub fn resolve_suffix(&self, path: &str) -> Option<String> {
+        let p = normalize(path);
+        if self.index.contains_key(&p) {
+            return Some(p);
+        }
+        let needle = format!("/{p}");
+        let mut c: Vec<&String> = self.names.iter().filter(|n| n.ends_with(&needle)).collect();
+        c.sort_by(|a, b| a.len().cmp(&b.len()).then(a.cmp(b)));
+        c.first().map(|s| s.to_string())
+    }
+
+    /// 파트의 관계 파일(`dir/_rels/file.rels`) → Id → [`Rel`]. 대상 경로는 패키지 절대 경로로 해석.
+    pub fn rels_for(&mut self, part: &str, max_depth: usize) -> Result<HashMap<String, Rel>, ParseError> {
+        use super::xml::{Ev, XmlReader};
+        let (dir, file) = match part.rsplit_once('/') {
             Some((d, f)) => (d, f),
-            None => ("", part_path),
+            None => ("", part),
         };
-        let rels_path = if dir.is_empty() {
-            format!("_rels/{file}.rels")
-        } else {
-            format!("{dir}/_rels/{file}.rels")
-        };
-
+        let rels_path = if dir.is_empty() { format!("_rels/{file}.rels") } else { format!("{dir}/_rels/{file}.rels") };
         let mut map = HashMap::new();
-        let xml = match self.get_str(&rels_path, fmt)? {
-            Some(x) => x,
-            None => return Ok(map),
-        };
-
-        let mut reader = Reader::from_str(&xml);
+        let Some(xml) = self.read_str(&rels_path)? else { return Ok(map) };
+        let mut r = XmlReader::new(&xml, self.fmt, max_depth);
         loop {
-            match reader.read_event() {
-                Ok(Event::Eof) => break,
-                Ok(Event::Empty(e)) | Ok(Event::Start(e))
-                    if e.name().as_ref() == b"Relationship" =>
-                {
-                    let mut id = None;
-                    let mut target = None;
-                    let mut external = false;
-                    for a in e.attributes().flatten() {
-                        match a.key.as_ref() {
-                            b"Id" => id = a.unescape_value().ok().map(|v| v.to_string()),
-                            b"Target" => target = a.unescape_value().ok().map(|v| v.to_string()),
-                            b"TargetMode" => {
-                                external =
-                                    a.unescape_value().map(|v| v == "External").unwrap_or(false);
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let (Some(id), Some(target)) = (id, target) {
-                        let resolved =
-                            if external { target } else { resolve_relative(dir, &target) };
-                        map.insert(id, resolved);
-                    }
+            match r.next()? {
+                Ev::Eof => break,
+                Ev::Start(t) | Ev::Empty(t) if t.local == "Relationship" => {
+                    let (Some(id), Some(target)) = (t.attr("Id"), t.attr("Target")) else { continue };
+                    let external = t.attr("TargetMode") == Some("External");
+                    let target = if external { target.to_string() } else { resolve_relative(dir, target) };
+                    map.insert(id.to_string(), Rel { target, external });
                 }
-                Ok(_) => {}
-                Err(e) => return Err(ParseError::markup(fmt, format!("{rels_path}: {e}"))),
+                _ => {}
             }
         }
         Ok(map)
     }
+}
 
-    /// `rels_for` 결과 중 **이미지 파트만** 골라
-    /// relationship Id → (alt stem, base64 [`ImageData`](crate::ir::ImageData)) 로 변환.
-    /// 파서는 본문 XML 에서 만난 `r:embed`/`r:id` 로 이 맵을 조회해 `Block::Image` 를 만든다.
-    #[cfg(any(feature = "docx", feature = "pptx"))]
-    pub fn image_rels(
-        &self,
-        part_path: &str,
-        fmt: &'static str,
-    ) -> Result<HashMap<String, (String, crate::ir::ImageData)>, ParseError> {
-        let rels = self.rels_for(part_path, fmt)?;
-        let mut out = HashMap::new();
-        for (id, target) in rels {
-            let mime = super::media::mime_from_path(&target);
-            if !mime.starts_with("image/") {
-                continue;
-            }
-            if let Some(bytes) = self.get(&target) {
-                let data = crate::ir::ImageData::Base64 {
-                    mime: mime.to_string(),
-                    data: super::media::base64_encode(bytes),
-                };
-                out.insert(id, (super::media::stem_of(&target), data));
-            }
-        }
-        Ok(out)
+fn normalize(name: &str) -> String {
+    name.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
+/// XML 파트 바이트 → 문자열. BOM 으로 UTF-16 을 가르고, 그 밖에는 UTF-8 로 본다.
+pub(crate) fn decode_xml_bytes(bytes: &[u8], fmt: &'static str, name: &str) -> Result<String, ParseError> {
+    if bytes.len() >= 2 && (bytes[..2] == [0xFF, 0xFE] || bytes[..2] == [0xFE, 0xFF]) {
+        let le = bytes[0] == 0xFF;
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| if le { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) })
+            .collect();
+        return String::from_utf16(&u16s).map_err(|e| ParseError::encoding(fmt, format!("{name}: {e}")));
     }
+    let s = std::str::from_utf8(bytes).map_err(|e| ParseError::encoding(fmt, format!("{name}: {e}")))?;
+    Ok(s.strip_prefix('\u{feff}').unwrap_or(s).to_string())
 }
 
 /// `.rels` 의 상대 Target 을 패키지 절대 파트 경로로 해석 (`..`/`.`/선두 `/` 처리).
-/// 예: base_dir=`ppt/slides`, target=`../media/image1.png` → `ppt/media/image1.png`.
-#[cfg(any(feature = "docx", feature = "pptx"))]
-fn resolve_relative(base_dir: &str, target: &str) -> String {
+pub(crate) fn resolve_relative(base_dir: &str, target: &str) -> String {
     if let Some(stripped) = target.strip_prefix('/') {
         return stripped.to_string();
     }
-    let mut parts: Vec<&str> =
-        if base_dir.is_empty() { Vec::new() } else { base_dir.split('/').collect() };
+    let mut parts: Vec<&str> = if base_dir.is_empty() { Vec::new() } else { base_dir.split('/').collect() };
     for seg in target.split('/') {
         match seg {
             "" | "." => {}
@@ -197,8 +187,7 @@ fn resolve_relative(base_dir: &str, target: &str) -> String {
 }
 
 /// 숫자 구간을 수치로 비교하는 자연 정렬 (slide2 < slide10).
-#[cfg(any(feature = "pptx", feature = "hwpx"))]
-fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut ai = a.chars().peekable();
     let mut bi = b.chars().peekable();
     loop {
@@ -228,7 +217,6 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-#[cfg(any(feature = "pptx", feature = "hwpx"))]
 fn take_number(it: &mut std::iter::Peekable<std::str::Chars>) -> u64 {
     let mut n: u64 = 0;
     while let Some(c) = it.peek().copied() {
@@ -240,4 +228,70 @@ fn take_number(it: &mut std::iter::Peekable<std::str::Chars>) -> u64 {
         }
     }
     n
+}
+
+/// 이미지 엔트리 → [`ImageData`](crate::ir::ImageData). 옵션에 따라 base64 로 읽거나 경로만 남긴다.
+/// 상한(수·크기)을 넘은 이미지는 경로 참조로 남기고 진단 문자열을 돌려준다.
+pub(crate) struct ImageLoader {
+    pub extract: bool,
+    pub count: usize,
+    pub skipped: Vec<String>,
+}
+
+impl ImageLoader {
+    pub fn new(extract: bool) -> Self {
+        ImageLoader { extract, count: 0, skipped: Vec::new() }
+    }
+
+    pub fn load(&mut self, pkg: &mut ZipPackage, path: &str) -> Result<Option<crate::ir::ImageData>, ParseError> {
+        use crate::ir::ImageData;
+        let Some(path) = pkg.resolve_suffix(path) else { return Ok(None) };
+        let mime = super::media::mime_from_path(&path);
+        if !self.extract {
+            return Ok(Some(ImageData::Path(path)));
+        }
+        if self.count >= pkg.limits.max_images {
+            self.skipped.push(format!("{path} (max_images {})", pkg.limits.max_images));
+            return Ok(Some(ImageData::Path(path)));
+        }
+        let size = pkg.index.get(&path).and_then(|&i| pkg.zip.by_index(i).ok().map(|f| f.size())).unwrap_or(0);
+        if size > pkg.limits.max_image_bytes {
+            self.skipped.push(format!("{path} ({size} bytes > max_image_bytes)"));
+            return Ok(Some(ImageData::Path(path)));
+        }
+        let Some(bytes) = pkg.read(&path)? else { return Ok(None) };
+        if bytes.len() as u64 > pkg.limits.max_image_bytes {
+            self.skipped.push(format!("{path} ({} bytes > max_image_bytes)", bytes.len()));
+            return Ok(Some(ImageData::Path(path)));
+        }
+        self.count += 1;
+        let mime = if mime == "application/octet-stream" { super::media::sniff_image_mime(&bytes) } else { mime };
+        Ok(Some(ImageData::Base64 { mime: mime.to_string(), data: super::media::base64_encode(&bytes) }))
+    }
+
+    /// 상한 때문에 건너뛴 이미지가 있으면 진단으로 남긴다.
+    pub fn report(&self, doc: &mut crate::ir::Document) {
+        if !self.skipped.is_empty() {
+            doc.diagnose(
+                "image.limit_skipped",
+                format!("{} image(s) kept as path references only: {}", self.skipped.len(), self.skipped.join(", ")),
+                None,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_xml_bytes;
+
+    #[test]
+    fn utf16_parts_with_bom() {
+        let le = [0xFF, 0xFE, b'<', 0, 0x00, 0xAC, b'>', 0];
+        assert_eq!(decode_xml_bytes(&le, "t", "x").unwrap(), "<가>");
+        let be = [0xFE, 0xFF, 0, b'a', 0xAC, 0x00];
+        assert_eq!(decode_xml_bytes(&be, "t", "x").unwrap(), "a가");
+        let utf8 = "\u{feff}<a/>".as_bytes();
+        assert_eq!(decode_xml_bytes(utf8, "t", "x").unwrap(), "<a/>");
+    }
 }

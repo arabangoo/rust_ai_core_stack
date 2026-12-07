@@ -1,25 +1,29 @@
-//! HWPX 파서 — README §5-2 (전략 1: HWPX 우선).
+//! HWPX(한컴 OWPML, KS X 6101) 파서 — README §7.
 //!
-//! HWPX(한컴 OWPML)는 ZIP+XML 이라 DOCX 와 거의 같은 방식으로 다룬다.
+//! - `Contents/header.xml`
+//!   - `hh:style engName="Outline N"` → 헤딩 레벨
+//!   - `hh:charPr` 의 `hh:bold`/`hh:italic`/`hh:strikeout` → 글자 서식 (`hp:run charPrIDRef`)
+//!   - `hh:paraPr` 의 `hh:heading type=OUTLINE|NUMBER|BULLET level` → 개요 헤딩 / 번호·글머리 목록
+//! - `Contents/section{N}.xml`
+//!   - 문단은 **스택**과 컨테이너(표 셀, 각주)로 다룬다. 표·그림이 문단 한가운데 있어도
+//!     앞 글 → 표 → 뒤 글 순서가 지켜진다 (0.1 은 표 앞 글과 각주 앞 글을 잃었다).
+//!   - 표: `hp:cellAddr`(절대 위치) + `hp:cellSpan`(병합).
+//!   - 각주·미주 `hp:footNote`/`hp:endNote` → 본문 `[^n]` + 문서 끝 `Footnote`.
+//!   - 수식 `hp:equation/hp:script` → EqEdit → LaTeX ([`super::eqedit`]).
+//!   - 머리말·꼬리말(`hp:header`/`hp:footer`)과 숨은 설명은 본문에서 뺀다.
+//! - `Contents/content.hpf`: 제목·작성자·언어, 이미지 매니페스트.
 //!
-//! - `Contents/header.xml` 의 `<hh:style id engName="Outline N">` → **styleID → Heading 레벨** 맵.
-//!   (한글 `name` 은 인코딩 이슈가 있으나 `engName` 은 ASCII 라 안정적)
-//! - `Contents/section{0,1,…}.xml` 의 `<hp:p styleIDRef>/<hp:run>/<hp:t>` → Heading/Paragraph,
-//!   `<hp:tbl>/<hp:tr>/<hp:tc>` → Table.
-//! - 네임스페이스 prefix 변동에 견디도록 **local name**(`:` 뒤)으로 비교한다.
-//!
-//! 구조/엘리먼트명은 공개 OWPML 스펙 및 MIT 라이선스 `rhwp` 구조 학습 기반 clean-room 재구현.
-//! 글자모양(굵게/기울임)은 charPr 참조라 v0.2 에서는 미보존(텍스트·헤딩·표 우선).
+//! 요소 이름은 공개 OWPML 규격과 MIT `rhwp` 의 구조 학습을 바탕으로 한 clean-room 재구현이다.
 
 use std::collections::HashMap;
 use std::io::Read;
 
-use quick_xml::events::Event;
-use quick_xml::reader::Reader;
-
 use crate::error::ParseError;
 use crate::ir::*;
-use crate::parsers::ooxml::OoxmlPackage;
+use crate::options::ParseOptions;
+use crate::parsers::lists::{build_list, FlatItem};
+use crate::parsers::ooxml::{ImageLoader, ZipPackage};
+use crate::parsers::xml::{Ev, Tag, XmlReader};
 use crate::registry::FormatParser;
 
 const FMT: &str = "hwpx";
@@ -36,297 +40,515 @@ impl FormatParser for HwpxParser {
     }
 
     fn can_parse_bytes(&self, _header: &[u8]) -> bool {
-        // ZIP 매직(PK)은 OOXML 과 공통이라 매직 폴백으로는 식별 불가 → 확장자 디스패치만.
         false
     }
 
     fn parse(&self, input: &mut dyn Read, filename: &str) -> Result<Document, ParseError> {
-        let pkg = OoxmlPackage::from_reader(input, FMT)?;
+        self.parse_with(input, filename, &ParseOptions::default())
+    }
 
-        let styles = parse_header_styles(&pkg)?;
+    fn parse_with(&self, input: &mut dyn Read, filename: &str, opts: &ParseOptions) -> Result<Document, ParseError> {
+        let data = super::read_all(input, opts.limits.max_input_bytes, FMT)?;
+        self.parse_owned(data, filename, opts)
+    }
 
+    fn parse_owned(&self, data: Vec<u8>, filename: &str, opts: &ParseOptions) -> Result<Document, ParseError> {
+        let mut pkg = ZipPackage::open(data, FMT, opts.limits)?;
+        let depth = opts.limits.max_nesting_depth;
+        let head = parse_header(&mut pkg, depth)?;
         let sections = pkg.names_matching("Contents/section", ".xml");
         if sections.is_empty() {
             return Err(ParseError::container(FMT, "no Contents/section*.xml"));
         }
+        let mut doc = Document::new(DocumentMetadata::new(SourceFormat::Hwpx, filename));
+        let manifest = parse_manifest(&mut pkg, &mut doc.metadata, depth)?;
 
-        let mut metadata = DocumentMetadata::new(SourceFormat::Hwpx, filename);
-        metadata.title = parse_title(&pkg);
-
-        // content.hpf 매니페스트 → binaryItemID → 이미지.
-        let images = build_images(&pkg)?;
-
-        let mut blocks: Vec<Block> = Vec::new();
+        let mut st = State {
+            head: &head,
+            manifest: &manifest,
+            images: ImageLoader::new(opts.extract_images),
+            notes: Vec::new(),
+            note_seq: 0,
+            depth,
+            skipped: 0,
+        };
         for section in &sections {
             let xml = pkg
-                .get_str(section, FMT)?
+                .read_str(section)?
                 .ok_or_else(|| ParseError::container(FMT, format!("missing {section}")))?;
-            parse_section(&xml, &styles, &images, &mut blocks)?;
+            let blocks = parse_section(&xml, &mut pkg, &mut st)?;
+            doc.blocks.extend(blocks);
         }
-
-        Ok(Document { metadata, blocks })
+        for (id, content) in std::mem::take(&mut st.notes) {
+            doc.blocks.push(Block::Footnote { id, content });
+        }
+        if st.skipped > 0 {
+            doc.diagnose(
+                "hwpx.header_footer_removed",
+                format!("{} header/footer/hidden-comment block(s) excluded from the body", st.skipped),
+                None,
+            );
+        }
+        st.images.report(&mut doc);
+        Ok(doc)
     }
 }
 
-/// header.xml → styleID → Heading 레벨 맵 (engName "Outline N"/"Title" 기준).
-fn parse_header_styles(pkg: &OoxmlPackage) -> Result<HashMap<String, u8>, ParseError> {
-    let mut map = HashMap::new();
-    let xml = match pkg.get_str("Contents/header.xml", FMT)? {
-        Some(x) => x,
-        None => return Ok(map),
-    };
-    let mut reader = Reader::from_str(&xml);
+#[derive(Clone, Copy, PartialEq)]
+enum ParaKind {
+    Outline,
+    Number,
+    Bullet,
+}
+
+#[derive(Default)]
+struct Head {
+    heading: HashMap<String, u8>,
+    chars: HashMap<String, (bool, bool, bool)>,
+    paras: HashMap<String, (ParaKind, usize)>,
+}
+
+fn parse_header(pkg: &mut ZipPackage, depth: usize) -> Result<Head, ParseError> {
+    let mut h = Head::default();
+    let Some(xml) = pkg.read_str("Contents/header.xml")? else { return Ok(h) };
+    let mut r = XmlReader::new(&xml, FMT, depth);
+    let mut char_id: Option<String> = None;
+    let mut cur_char = (false, false, false);
+    let mut para_id: Option<String> = None;
     loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if local_name(e.name().as_ref()) == b"style" => {
-                let id = attr_val(&e, b"id");
-                let eng = attr_val(&e, b"engName").unwrap_or_default();
-                if let (Some(id), Some(level)) = (id, heading_level(&eng)) {
-                    map.insert(id, level);
+        match r.next()? {
+            Ev::Eof => break,
+            Ev::Start(t) | Ev::Empty(t) => match t.local.as_str() {
+                "style" => {
+                    let id = t.attr("id");
+                    let eng = t.attr("engName").unwrap_or("");
+                    let name = t.attr("name").unwrap_or("");
+                    if let (Some(id), Some(l)) = (id, heading_level(eng).or_else(|| heading_level_ko(name))) {
+                        h.heading.insert(id.to_string(), l);
+                    }
+                }
+                "charPr" => {
+                    char_id = t.attr("id").map(str::to_string);
+                    cur_char = (false, false, false);
+                }
+                "bold" if char_id.is_some() => cur_char.0 = true,
+                "italic" if char_id.is_some() => cur_char.1 = true,
+                "strikeout" if char_id.is_some() => {
+                    cur_char.2 = !matches!(t.attr("shape"), Some("NONE") | None);
+                }
+                "paraPr" => para_id = t.attr("id").map(str::to_string),
+                "heading" if para_id.is_some() => {
+                    let kind = match t.attr("type") {
+                        Some("OUTLINE") => Some(ParaKind::Outline),
+                        Some("NUMBER") => Some(ParaKind::Number),
+                        Some("BULLET") => Some(ParaKind::Bullet),
+                        _ => None,
+                    };
+                    let level = t.attr("level").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    if let (Some(k), Some(id)) = (kind, para_id.clone()) {
+                        h.paras.insert(id, (k, level));
+                    }
+                }
+                _ => {}
+            },
+            Ev::End(n) if n == "charPr" => {
+                if let Some(id) = char_id.take() {
+                    h.chars.insert(id, cur_char);
                 }
             }
-            Ok(_) => {}
-            Err(e) => return Err(ParseError::markup(FMT, format!("header.xml: {e}"))),
+            Ev::End(n) if n == "paraPr" => para_id = None,
+            _ => {}
         }
     }
-    Ok(map)
+    Ok(h)
 }
 
-/// content.hpf(opf) 의 `<dc:title>` 추출 (있으면).
-fn parse_title(pkg: &OoxmlPackage) -> Option<String> {
-    let xml = pkg.get_str("Contents/content.hpf", FMT).ok().flatten()?;
-    let mut reader = Reader::from_str(&xml);
-    let mut in_title = false;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) if local_name(e.name().as_ref()) == b"title" => in_title = true,
-            Ok(Event::Text(t)) if in_title => {
-                let s = t.unescape().ok()?.trim().to_string();
-                return if s.is_empty() { None } else { Some(s) };
-            }
-            Ok(Event::End(_)) => in_title = false,
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    None
-}
-
-/// content.hpf 매니페스트(`<opf:item id href media-type>`)로 BinData 이미지를 적재.
-/// → binaryItemID → (alt stem, base64 [`ImageData`]). 이미지(media-type `image/*`)만.
-fn build_images(pkg: &OoxmlPackage) -> Result<HashMap<String, (String, ImageData)>, ParseError> {
+/// content.hpf: 메타데이터 + 이미지 매니페스트(id → href).
+fn parse_manifest(
+    pkg: &mut ZipPackage,
+    meta: &mut DocumentMetadata,
+    depth: usize,
+) -> Result<HashMap<String, String>, ParseError> {
     let mut out = HashMap::new();
-    let xml = match pkg.get_str("Contents/content.hpf", FMT)? {
-        Some(x) => x,
-        None => return Ok(out),
-    };
-    let mut reader = Reader::from_str(&xml);
+    let Some(xml) = pkg.read_str("Contents/content.hpf")? else { return Ok(out) };
+    let mut r = XmlReader::new(&xml, FMT, depth);
+    let mut cur = String::new();
     loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Ok(Event::Start(e)) | Ok(Event::Empty(e))
-                if local_name(e.name().as_ref()) == b"item" =>
-            {
-                let id = attr_val(&e, b"id");
-                let href = attr_val(&e, b"href");
-                let media = attr_val(&e, b"media-type").unwrap_or_default();
-                if let (Some(id), Some(href)) = (id, href) {
-                    let path_mime = super::media::mime_from_path(&href);
-                    if !media.starts_with("image/") && !path_mime.starts_with("image/") {
-                        continue;
-                    }
-                    // href 가 패키지 루트/Contents 중 어느 기준이든 폴백 해석.
-                    if let Some(bytes) = pkg.get(&href).or_else(|| pkg.get_by_suffix(&href)) {
-                        let mime = if media.starts_with("image/") {
-                            media.clone()
-                        } else {
-                            path_mime.to_string()
-                        };
-                        let data = ImageData::Base64 {
-                            mime,
-                            data: super::media::base64_encode(bytes),
-                        };
-                        out.insert(id, (super::media::stem_of(&href), data));
-                    }
+        match r.next()? {
+            Ev::Eof => break,
+            Ev::Start(t) | Ev::Empty(t) if t.local == "item" => {
+                let (Some(id), Some(href)) = (t.attr("id"), t.attr("href")) else { continue };
+                let media = t.attr("media-type").unwrap_or("");
+                if media.starts_with("image/") || super::media::mime_from_path(href).starts_with("image/") {
+                    out.insert(id.to_string(), href.to_string());
                 }
             }
-            Ok(_) => {}
-            Err(e) => return Err(ParseError::markup(FMT, format!("content.hpf: {e}"))),
+            Ev::Start(t) => cur = t.local,
+            Ev::Text(s) if !s.trim().is_empty() => {
+                let v = s.trim().to_string();
+                match cur.as_str() {
+                    "title" => meta.title = Some(v),
+                    "creator" => meta.author = Some(v),
+                    "language" => meta.language = Some(v),
+                    _ => {}
+                }
+            }
+            Ev::End(_) => cur.clear(),
+            _ => {}
         }
     }
     Ok(out)
 }
 
+struct State<'h> {
+    head: &'h Head,
+    manifest: &'h HashMap<String, String>,
+    images: ImageLoader,
+    notes: Vec<(String, Vec<Inline>)>,
+    note_seq: usize,
+    depth: usize,
+    skipped: usize,
+}
+
+#[derive(Default)]
+struct Para {
+    runs: Vec<Inline>,
+    style: Option<String>,
+    para_pr: Option<String>,
+    continued: bool,
+    /// 이 문단이 열릴 때의 컨테이너 깊이.
+    cont: usize,
+}
+
+enum Cont {
+    Cell { row: Option<usize>, col: Option<usize>, rows: usize, cols: usize, text: String },
+    Note { inlines: Vec<Inline> },
+}
+
 struct TableCtx {
-    rows: Vec<Vec<String>>,
-    cur_row: Vec<String>,
-    cell_buf: String,
+    b: TableBuilder,
+    row: usize,
+    started: bool,
 }
 
-impl TableCtx {
-    fn new() -> Self {
-        TableCtx { rows: Vec::new(), cur_row: Vec::new(), cell_buf: String::new() }
-    }
-    fn into_table(self) -> Table {
-        let mut rows = self.rows;
-        let headers = if rows.is_empty() { Vec::new() } else { rows.remove(0) };
-        Table { headers, rows, caption: None }
-    }
+struct Sec<'a, 'h> {
+    st: &'a mut State<'h>,
+    pkg: &'a mut ZipPackage,
+    blocks: Vec<Block>,
+    list: Vec<FlatItem>,
+    paras: Vec<Para>,
+    conts: Vec<Cont>,
+    tables: Vec<TableCtx>,
+    stack: Vec<String>,
+    fmt: (bool, bool, bool),
+    script: Option<String>,
 }
 
-type ImageMap = HashMap<String, (String, ImageData)>;
-
-fn parse_section(
-    xml: &str,
-    styles: &HashMap<String, u8>,
-    images: &ImageMap,
-    blocks: &mut Vec<Block>,
-) -> Result<(), ParseError> {
-    let mut reader = Reader::from_str(xml);
-
-    let mut para_text = String::new();
-    let mut para_style: Option<String> = None;
-    let mut in_text = false;
-    let mut tables: Vec<TableCtx> = Vec::new();
-
+fn parse_section(xml: &str, pkg: &mut ZipPackage, st: &mut State) -> Result<Vec<Block>, ParseError> {
+    let mut r = XmlReader::new(xml, FMT, st.depth);
+    let mut s = Sec {
+        st,
+        pkg,
+        blocks: Vec::new(),
+        list: Vec::new(),
+        paras: Vec::new(),
+        conts: Vec::new(),
+        tables: Vec::new(),
+        stack: Vec::new(),
+        fmt: (false, false, false),
+        script: None,
+    };
     loop {
-        let ev = reader
-            .read_event()
-            .map_err(|e| ParseError::markup(FMT, format!("section: {e}")))?;
-        match ev {
-            Event::Eof => break,
-            Event::Start(e) | Event::Empty(e) => {
-                // 그림: BinData 를 참조하는 binaryItemIDRef 속성을 가진 엘리먼트
-                // (`<hp:pic>/<hc:img binaryItemIDRef>`). 표 밖에서만 블록으로.
-                if tables.is_empty() {
-                    if let Some(rid) = attr_val_local(&e, b"binaryItemIDRef") {
-                        if let Some((alt, data)) = images.get(&rid) {
-                            blocks.push(Block::Image { alt: alt.clone(), data: data.clone() });
-                        }
-                    }
+        match r.next()? {
+            Ev::Eof => break,
+            Ev::Start(t) => {
+                if matches!(t.local.as_str(), "header" | "footer" | "hiddenComment" | "masterPage") {
+                    s.st.skipped += 1;
+                    r.skip_subtree()?;
+                    continue;
                 }
-                match local_name(e.name().as_ref()) {
-                    b"p" => {
-                        para_text.clear();
-                        para_style = attr_val(&e, b"styleIDRef");
+                s.start(&t)?;
+                s.stack.push(t.local.clone());
+            }
+            Ev::Empty(t) => s.empty(&t)?,
+            Ev::Text(txt) => s.text(&txt),
+            Ev::End(name) => {
+                s.stack.pop();
+                s.end(&name);
+            }
+        }
+    }
+    s.flush_list();
+    Ok(s.blocks)
+}
+
+impl Sec<'_, '_> {
+    fn parent(&self) -> &str {
+        self.stack.last().map(String::as_str).unwrap_or("")
+    }
+
+    fn push_inline(&mut self, i: Inline) {
+        if self.paras.is_empty() {
+            self.paras.push(Para { cont: self.conts.len(), ..Default::default() });
+        }
+        self.paras.last_mut().expect("non-empty").runs.push(i);
+    }
+
+    fn styled(&self, s: &str) -> Inline {
+        let (b, i, k) = self.fmt;
+        let mut x = Inline::Text(s.to_string());
+        if k {
+            x = Inline::Strike(Box::new(x));
+        }
+        if i {
+            x = Inline::Italic(Box::new(x));
+        }
+        if b {
+            x = Inline::Bold(Box::new(x));
+        }
+        x
+    }
+
+    fn flush_list(&mut self) {
+        if !self.list.is_empty() {
+            let items = std::mem::take(&mut self.list);
+            if let Some(b) = build_list(items, self.st.depth) {
+                self.blocks.push(b);
+            }
+        }
+    }
+
+    fn emit(&mut self, b: Block) {
+        self.flush_list();
+        self.blocks.push(b);
+    }
+
+    /// 같은 컨테이너의 열린 문단 앞부분을 내보낸다 (표·그림·안쪽 문단 앞에서).
+    fn flush_partial(&mut self) {
+        let depth = self.conts.len();
+        let Some(top) = self.paras.last_mut() else { return };
+        if top.cont != depth {
+            return;
+        }
+        if plain_text(&top.runs).trim().is_empty() && !top.runs.iter().any(|i| matches!(i, Inline::Math(_) | Inline::FootnoteRef(_))) {
+            return;
+        }
+        let runs = std::mem::take(&mut top.runs);
+        let style = top.style.clone();
+        let para_pr = top.para_pr.clone();
+        let was_continued = top.continued;
+        top.continued = true;
+        let p = Para { runs, style, para_pr, continued: was_continued, cont: depth };
+        self.finish(p);
+    }
+
+    fn finish(&mut self, p: Para) {
+        let has = !plain_text(&p.runs).trim().is_empty()
+            || p.runs.iter().any(|i| matches!(i, Inline::Math(_) | Inline::FootnoteRef(_)));
+        match self.conts.last_mut() {
+            Some(Cont::Cell { text, .. }) => {
+                if has {
+                    if !text.is_empty() {
+                        text.push(' ');
                     }
-                    b"t" => in_text = true,
-                    b"tbl" => tables.push(TableCtx::new()),
-                    b"tc" => {
-                        if let Some(t) = tables.last_mut() {
-                            t.cell_buf.clear();
-                        }
+                    text.push_str(plain_text(&p.runs).trim());
+                }
+                return;
+            }
+            Some(Cont::Note { inlines }) => {
+                if has {
+                    if !inlines.is_empty() {
+                        inlines.push(Inline::Text(" ".into()));
                     }
-                    _ => {}
+                    inlines.extend(p.runs);
+                }
+                return;
+            }
+            None => {}
+        }
+        if !has {
+            return;
+        }
+        let text_of = |runs: &[Inline]| plain_text(runs).split_whitespace().collect::<Vec<_>>().join(" ");
+        if !p.continued {
+            if let Some(level) = p.style.as_ref().and_then(|s| self.st.head.heading.get(s).copied()) {
+                self.emit(Block::Heading { level, text: text_of(&p.runs) });
+                return;
+            }
+            if let Some((kind, level)) = p.para_pr.as_ref().and_then(|id| self.st.head.paras.get(id).copied()) {
+                match kind {
+                    ParaKind::Outline => {
+                        let l = (level + 1).clamp(1, 6) as u8;
+                        self.emit(Block::Heading { level: l, text: text_of(&p.runs) });
+                        return;
+                    }
+                    ParaKind::Number | ParaKind::Bullet => {
+                        self.list.push(FlatItem { level, ordered: kind == ParaKind::Number, content: p.runs });
+                        return;
+                    }
                 }
             }
-            Event::Text(t) => {
-                if in_text {
-                    let s = t
-                        .unescape()
-                        .map_err(|e| ParseError::markup(FMT, format!("hp:t: {e}")))?;
-                    if let Some(tbl) = tables.last_mut() {
-                        tbl.cell_buf.push_str(&s);
-                    } else {
-                        para_text.push_str(&s);
+        }
+        self.emit(Block::Paragraph(p.runs));
+    }
+
+    fn start(&mut self, t: &Tag) -> Result<(), ParseError> {
+        match t.local.as_str() {
+            "p" => {
+                self.flush_partial();
+                self.paras.push(Para {
+                    style: t.attr("styleIDRef").map(str::to_string),
+                    para_pr: t.attr("paraPrIDRef").map(str::to_string),
+                    cont: self.conts.len(),
+                    ..Default::default()
+                });
+            }
+            "run" => self.set_char(t),
+            "tbl" => {
+                // 같은 컨테이너에서 열린 문단의 앞 글을 표보다 먼저 내보낸다.
+                self.flush_partial();
+                self.tables.push(TableCtx { b: TableBuilder::new(), row: 0, started: false });
+            }
+            "tr" => {
+                if let Some(tb) = self.tables.last_mut() {
+                    if tb.started {
+                        tb.row += 1;
+                    }
+                    tb.started = true;
+                }
+            }
+            "tc" => self.conts.push(Cont::Cell { row: None, col: None, rows: 1, cols: 1, text: String::new() }),
+            "footNote" | "endNote" => self.conts.push(Cont::Note { inlines: Vec::new() }),
+            "equation" => self.script = Some(String::new()),
+            "pic" => {}
+            _ => self.attrs(t)?,
+        }
+        Ok(())
+    }
+
+    fn empty(&mut self, t: &Tag) -> Result<(), ParseError> {
+        match t.local.as_str() {
+            // 빈 <hp:t/> 는 글자가 없다 (0.1 은 이것을 여는 태그로 보고 뒤 글을 잘못 모았다).
+            "t" | "p" => {}
+            "run" => self.set_char(t),
+            "tab" if self.parent() == "t" || self.parent() == "run" => self.push_inline(self.styled("\t")),
+            "lineBreak" => self.push_inline(Inline::LineBreak),
+            "nbSpace" | "fwSpace" => self.push_inline(self.styled(" ")),
+            "hyphen" => self.push_inline(self.styled("-")),
+            _ => self.attrs(t)?,
+        }
+        Ok(())
+    }
+
+    fn attrs(&mut self, t: &Tag) -> Result<(), ParseError> {
+        match t.local.as_str() {
+            "cellAddr" => {
+                if let Some(Cont::Cell { row, col, .. }) = self.conts.last_mut() {
+                    *row = t.attr("rowAddr").and_then(|v| v.parse().ok());
+                    *col = t.attr("colAddr").and_then(|v| v.parse().ok());
+                }
+            }
+            "cellSpan" => {
+                if let Some(Cont::Cell { rows, cols, .. }) = self.conts.last_mut() {
+                    *rows = t.attr("rowSpan").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+                    *cols = t.attr("colSpan").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+                }
+            }
+            "img" => {
+                if let Some(href) = t.attr("binaryItemIDRef").and_then(|id| self.st.manifest.get(id)).cloned() {
+                    let alt = super::media::stem_of(&href);
+                    if matches!(self.conts.last(), Some(Cont::Cell { .. })) {
+                        self.push_inline(Inline::Text(format!(" {alt} ")));
+                    } else if let Some(data) = self.st.images.load(self.pkg, &href)? {
+                        self.flush_partial();
+                        self.emit(Block::Image { alt, data });
                     }
                 }
             }
-            Event::End(e) => match local_name(e.name().as_ref()) {
-                b"t" => in_text = false,
-                b"p" => {
-                    if let Some(tbl) = tables.last_mut() {
-                        if !tbl.cell_buf.is_empty() && !tbl.cell_buf.ends_with(' ') {
-                            tbl.cell_buf.push(' ');
-                        }
-                    } else {
-                        emit_paragraph(blocks, &para_text, &para_style, styles);
-                    }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn set_char(&mut self, t: &Tag) {
+        self.fmt = t
+            .attr("charPrIDRef")
+            .and_then(|id| self.st.head.chars.get(id).copied())
+            .unwrap_or((false, false, false));
+    }
+
+    fn text(&mut self, s: &str) {
+        match self.parent() {
+            "t" => {
+                let i = self.styled(s);
+                self.push_inline(i);
+            }
+            "script" => {
+                if let Some(sc) = self.script.as_mut() {
+                    sc.push_str(s);
                 }
-                b"tc" => {
-                    if let Some(tbl) = tables.last_mut() {
-                        let cell = collapse(&std::mem::take(&mut tbl.cell_buf));
-                        tbl.cur_row.push(cell);
-                    }
-                }
-                b"tr" => {
-                    if let Some(tbl) = tables.last_mut() {
-                        tbl.rows.push(std::mem::take(&mut tbl.cur_row));
-                    }
-                }
-                b"tbl" => {
-                    if let Some(ctx) = tables.pop() {
-                        let table = ctx.into_table();
-                        if let Some(parent) = tables.last_mut() {
-                            for row in table.rows.iter() {
-                                parent.cell_buf.push_str(&row.join(" "));
-                                parent.cell_buf.push(' ');
-                            }
-                        } else {
-                            blocks.push(Block::Table(table));
-                        }
-                    }
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
-    Ok(())
-}
 
-fn emit_paragraph(
-    blocks: &mut Vec<Block>,
-    text: &str,
-    para_style: &Option<String>,
-    styles: &HashMap<String, u8>,
-) {
-    let text = collapse(text);
-    if text.is_empty() {
-        return;
-    }
-    let level = para_style.as_ref().and_then(|s| styles.get(s).copied());
-    match level {
-        Some(level) => blocks.push(Block::Heading { level, text }),
-        None => blocks.push(Block::Paragraph(vec![Inline::Text(text)])),
-    }
-}
-
-// ── 유틸 ─────────────────────────────────────────────────────
-
-/// `b"hp:p"` → `b"p"`, `b"tbl"` → `b"tbl"` (네임스페이스 prefix 제거).
-fn local_name(name: &[u8]) -> &[u8] {
-    match name.iter().position(|&b| b == b':') {
-        Some(i) => &name[i + 1..],
-        None => name,
-    }
-}
-
-fn attr_val(e: &quick_xml::events::BytesStart, key: &[u8]) -> Option<String> {
-    e.attributes().flatten().find_map(|a| {
-        if a.key.as_ref() == key {
-            a.unescape_value().ok().map(|v| v.to_string())
-        } else {
-            None
+    fn end(&mut self, name: &str) {
+        match name {
+            "p" => {
+                if let Some(p) = self.paras.pop() {
+                    self.finish(p);
+                }
+            }
+            "equation" => {
+                if let Some(sc) = self.script.take() {
+                    let latex = super::eqedit::to_latex(&sc);
+                    if !latex.is_empty() {
+                        self.push_inline(Inline::Math(latex));
+                    }
+                }
+            }
+            "footNote" | "endNote" => {
+                if let Some(Cont::Note { inlines }) = self.conts.pop() {
+                    self.st.note_seq += 1;
+                    let id = self.st.note_seq.to_string();
+                    self.st.notes.push((id.clone(), inlines));
+                    self.push_inline(Inline::FootnoteRef(id));
+                }
+            }
+            "tc" => {
+                if let Some(Cont::Cell { row, col, rows, cols, text }) = self.conts.pop() {
+                    if let Some(tb) = self.tables.last_mut() {
+                        let r = row.unwrap_or(tb.row);
+                        let c = col.unwrap_or_else(|| tb.b.next_free(r, 0));
+                        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        tb.b.place(r, c, text, rows, cols);
+                    }
+                }
+            }
+            "tbl" => {
+                if let Some(ctx) = self.tables.pop() {
+                    let table = ctx.b.build();
+                    match self.conts.last_mut() {
+                        Some(Cont::Cell { text, .. }) => {
+                            if let Some(t) = table {
+                                for row in std::iter::once(&t.headers).chain(t.rows.iter()) {
+                                    text.push(' ');
+                                    text.push_str(&row.join(" "));
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(t) = table {
+                                self.emit(Block::Table(t));
+                            }
+                        }
+                    }
+                }
+            }
+            "run" => self.fmt = (false, false, false),
+            _ => {}
         }
-    })
-}
-
-/// 속성 키를 **local name**(`:` 뒤)으로 비교 (네임스페이스 prefix 변동 대비).
-fn attr_val_local(e: &quick_xml::events::BytesStart, local: &[u8]) -> Option<String> {
-    e.attributes().flatten().find_map(|a| {
-        if local_name(a.key.as_ref()) == local {
-            a.unescape_value().ok().map(|v| v.to_string())
-        } else {
-            None
-        }
-    })
-}
-
-fn collapse(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// engName → Heading 레벨. "Outline N"/"Heading N" → N(1~6), "Title"→1, "Subtitle"→2.
@@ -345,4 +567,10 @@ fn heading_level(eng_name: &str) -> Option<u8> {
         }
     }
     None
+}
+
+/// 한글 스타일 이름 "개요 N" → N.
+fn heading_level_ko(name: &str) -> Option<u8> {
+    let rest = name.trim().strip_prefix("개요")?.trim();
+    rest.parse::<u8>().ok().map(|n| n.clamp(1, 6))
 }
