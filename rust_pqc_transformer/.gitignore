@@ -1,0 +1,13 @@
+/target
+/tests/fixtures/.tmp-estate
+*.pyd
+*.so
+__pycache__/
+# Private keys and key stores must never be committed; tests create stand-ins at run time.
+*.key
+*.p8
+*.p12
+*.pfx
+*.jks
+*.jceks
+*.keystore

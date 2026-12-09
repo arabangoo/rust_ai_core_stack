@@ -1,0 +1,13 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: api
+spec:
+  secretName: api-tls
+  dnsNames: ["api.example.test"]
+  privateKey:
+    algorithm: ECDSA
+    size: 384
+  issuerRef:
+    name: internal-ca
+    kind: ClusterIssuer

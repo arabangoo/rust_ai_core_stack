@@ -1,0 +1,54 @@
+# PROVISIONAL. Korean national post-quantum transition guidance. The draft
+# cryptographic safety criteria and transition guidebook were published in November
+# 2026 and are expected to be finalised in the first half of 2027. The dates below are
+# taken from secondary reports of that announcement, not from the draft text itself.
+# Replace this bundle when the final text is published.
+
+[bundle]
+id = "kr-provisional"
+version = "2026.12.08"
+title = "Korea post-quantum transition (provisional)"
+source = "Secondary reports of the 2026-11-16 national announcement; final criteria expected 2027 H1"
+min_reader = "0.1"
+provisional = true
+classes = ["important", "general"]
+default_class = "general"
+note = """
+Important systems: 2031. Other systems: 2035. KpqC algorithms (HAETAE, AIMer,
+SMAUG-T, NTRU+) are left undetermined until their standardisation and module
+validation status is confirmed from primary sources.
+"""
+
+[[rule]]
+id = "classical-general"
+family = ["RSA", "ECDH", "FFDH", "ECDSA", "EdDSA", "DSA"]
+disallowed_after = "2035-12-31"
+cite = "National announcement 2026-11-16 as reported (secondary source)"
+
+[[rule]]
+id = "classical-important"
+family = ["RSA", "ECDH", "FFDH", "ECDSA", "EdDSA", "DSA"]
+classes = ["important"]
+disallowed_after = "2031-12-31"
+cite = "National announcement 2026-11-16 as reported (important systems by 2031; secondary source)"
+
+[[rule]]
+id = "nist-pqc"
+family = ["ML-KEM", "ML-DSA", "SLH-DSA", "Hybrid-ML-KEM", "Composite-ML-DSA", "LMS", "XMSS"]
+verdict = "unknown"
+cite = "Draft cryptographic safety criteria (2026-11), not yet final"
+note = "acceptance of NIST post-quantum algorithms under the Korean criteria is not confirmed from the draft text"
+
+[[rule]]
+id = "kpqc"
+family = ["KpqC"]
+verdict = "unknown"
+cite = "KpqC final selection 2025-01; KS and KCMVP status not confirmed"
+note = "KpqC standardisation and validation status not confirmed from primary sources"
+
+[[rule]]
+id = "ntru-prime-hybrid"
+family = ["NTRU-Prime"]
+verdict = "unknown"
+cite = "Draft cryptographic safety criteria (2026-11), not yet final"
+note = "treatment of sntrup761 under the Korean criteria is not confirmed"

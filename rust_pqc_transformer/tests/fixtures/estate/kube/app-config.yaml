@@ -1,0 +1,4 @@
+app:
+  jwt:
+    algorithm: RSA
+    size: 1024

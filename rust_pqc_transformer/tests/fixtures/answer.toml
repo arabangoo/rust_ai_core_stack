@@ -1,0 +1,102 @@
+# Answer key for tests/fixtures/estate.
+#
+# Every row is something the scanner must report, and the scanner must report nothing
+# else. `what` is one of:
+#   <registry id>/<action>   an algorithm use (action: sign, verify, agree, generate)
+#   unresolved:<text>        an algorithm text that cannot be resolved offline
+#   certificate              a certificate
+#   protocol:<version>       a protocol version permitted by configuration
+#   key:<material>           private key or key store, recorded without reading it
+#   collect-failed           a source that could not be read
+#
+# Decoys that must NOT appear: docs/notes.md (pasted text), csr/request.pem
+# (certificate request), kube/app-config.yaml (not cert-manager), and the
+# commented-out lines in nginx/nginx.conf and ssh/sshd_config.
+
+rows = [
+  ["apache/ssl.conf", 3, "protocol:TLSv1.2"],
+  ["apache/ssl.conf", 3, "protocol:TLSv1.3"],
+  ["apache/ssl.conf", 4, "unresolved:HIGH"],
+  ["apache/ssl.conf", 5, "ECDH-P384/agree"],
+  ["apache/ssl.conf", 5, "FFDHE2048/agree"],
+
+  ["certs/broken.pem", 1, "collect-failed"],
+  ["certs/ec-p256.der", 0, "certificate"],
+  ["certs/ec-p256.der", 0, "ECDSA/sign"],
+  ["certs/ec-p256.der", 0, "ECDSA/verify"],
+  ["certs/ec-p256.pem", 1, "certificate"],
+  ["certs/ec-p256.pem", 1, "ECDSA/sign"],
+  ["certs/ec-p256.pem", 1, "ECDSA/verify"],
+  ["certs/ed25519.pem", 1, "certificate"],
+  ["certs/ed25519.pem", 1, "Ed25519/sign"],
+  ["certs/ed25519.pem", 1, "Ed25519/verify"],
+  ["certs/mldsa65.pem", 1, "certificate"],
+  ["certs/mldsa65.pem", 1, "ML-DSA-65/sign"],
+  ["certs/mldsa65.pem", 1, "ML-DSA-65/verify"],
+  ["certs/rsa2048-sha256.pem", 1, "certificate"],
+  ["certs/rsa2048-sha256.pem", 1, "RSA/sign"],
+  ["certs/rsa2048-sha256.pem", 1, "RSA/verify"],
+
+  ["haproxy/haproxy.cfg", 2, "ECDH/agree"],
+  ["haproxy/haproxy.cfg", 2, "RSA/sign"],
+  ["haproxy/haproxy.cfg", 3, "X25519MLKEM768/agree"],
+  ["haproxy/haproxy.cfg", 3, "SecP384r1MLKEM1024/agree"],
+  ["haproxy/haproxy.cfg", 4, "protocol:>= TLSv1.2"],
+  ["haproxy/haproxy.cfg", 7, "X448/agree"],
+
+  ["java/java.security", 4, "X25519/agree"],
+  ["java/java.security", 4, "ECDH-P256/agree"],
+  ["java/java.security", 4, "FFDHE3072/agree"],
+
+  ["keys/combined.pem", 1, "certificate"],
+  ["keys/combined.pem", 1, "ECDSA/sign"],
+  ["keys/combined.pem", 1, "ECDSA/verify"],
+  ["keys/combined.pem", 12, "key:private-key"],
+  ["keys/server.key", 0, "key:private-key"],
+  ["keystore/app.p12", 0, "key:key-store"],
+
+  ["nginx/nginx.conf", 5, "protocol:TLSv1.2"],
+  ["nginx/nginx.conf", 5, "protocol:TLSv1.3"],
+  ["nginx/nginx.conf", 6, "ECDH/agree"],
+  ["nginx/nginx.conf", 6, "ECDSA/sign"],
+  ["nginx/nginx.conf", 6, "RSA/sign"],
+  ["nginx/nginx.conf", 6, "FFDH/agree"],
+  ["nginx/nginx.conf", 6, "RSA-KEX/agree"],
+  ["nginx/nginx.conf", 7, "X25519MLKEM768/agree"],
+  ["nginx/nginx.conf", 7, "X25519/agree"],
+  ["nginx/nginx.conf", 7, "ECDH-P256/agree"],
+
+  ["openssl/openssl.cnf", 10, "protocol:>= TLSv1.2"],
+  ["openssl/openssl.cnf", 11, "X25519MLKEM768/agree"],
+  ["openssl/openssl.cnf", 11, "X25519/agree"],
+  ["openssl/openssl.cnf", 11, "ECDH-P256/agree"],
+  ["openssl/openssl.cnf", 12, "ECDSA/sign"],
+  ["openssl/openssl.cnf", 12, "RSASSA-PSS/sign"],
+  ["openssl/openssl.cnf", 12, "Ed25519/sign"],
+  ["openssl/openssl.cnf", 12, "ML-DSA-65/sign"],
+
+  ["site-a/server.crt", 1, "certificate"],
+  ["site-a/server.crt", 1, "RSA/sign"],
+  ["site-a/server.crt", 1, "RSA/verify"],
+  ["site-b/server.crt", 1, "certificate"],
+  ["site-b/server.crt", 1, "RSA/sign"],
+  ["site-b/server.crt", 1, "RSA/verify"],
+
+  ["kube/certificate.yaml", 8, "ECDSA/generate"],
+  ["kube/tls-secret.yaml", 7, "certificate"],
+  ["kube/tls-secret.yaml", 7, "ECDSA/sign"],
+  ["kube/tls-secret.yaml", 7, "ECDSA/verify"],
+  ["kube/tls-secret.yaml", 8, "key:private-key"],
+
+  ["ssh/authorized_keys", 2, "RSA/verify"],
+  ["ssh/known_hosts", 1, "ECDSA/verify"],
+  ["ssh/ssh_host_ed25519_key.pub", 1, "Ed25519/sign"],
+  ["ssh/sshd_config", 4, "mlkem768x25519-sha256/agree"],
+  ["ssh/sshd_config", 4, "sntrup761x25519-sha512/agree"],
+  ["ssh/sshd_config", 4, "X25519/agree"],
+  ["ssh/sshd_config", 4, "ECDH-P256/agree"],
+  ["ssh/sshd_config", 4, "FFDH/agree"],
+  ["ssh/sshd_config", 5, "Ed25519/verify"],
+  ["ssh/sshd_config", 5, "RSA/verify"],
+  ["ssh/sshd_config", 6, "RSA/verify"],
+]

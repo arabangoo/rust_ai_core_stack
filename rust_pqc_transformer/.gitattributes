@@ -1,0 +1,11 @@
+# Store text with LF and check it out with LF on every platform,
+# so fixtures and scripts are byte-identical across operating systems.
+* text=auto eol=lf
+
+# DER certificates are raw binary; never convert line endings.
+*.der binary
+
+# PEM material and shell scripts must keep LF.
+*.pem text eol=lf
+*.crt text eol=lf
+*.sh  text eol=lf

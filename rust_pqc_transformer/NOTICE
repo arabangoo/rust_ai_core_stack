@@ -1,0 +1,10 @@
+rust_pqc_transformer
+Copyright 2026 arabangoo
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+tests/schema/ contains unmodified copies of the CycloneDX JSON schemas
+(release 1.7.2: bom-1.7.schema.json, cryptography-defs.schema.json, spdx.schema.json,
+jsf-0.82.schema.json), used only to validate test output. They are
+Copyright OWASP Foundation and licensed under the Apache License, Version 2.0.
+Source: https://github.com/CycloneDX/specification/tree/1.7.2/schema

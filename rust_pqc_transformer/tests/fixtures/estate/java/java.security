@@ -1,0 +1,5 @@
+# Excerpt of a JDK java.security file
+jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, RC4, DES, \
+    MD5withRSA, DH keySize < 1024
+jdk.tls.namedGroups=x25519, secp256r1, \
+    ffdhe3072

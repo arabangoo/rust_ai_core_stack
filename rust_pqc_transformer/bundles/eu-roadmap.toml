@@ -1,0 +1,46 @@
+# Encoding of the EU coordinated implementation roadmap for the transition to
+# post-quantum cryptography (Part 1, v1.1, 2025-06-11). Not legal advice.
+
+[bundle]
+id = "eu-roadmap"
+version = "2026.12.08"
+title = "EU coordinated post-quantum transition roadmap"
+source = "EU coordinated implementation roadmap, Part 1, v1.1 (2025-06-11)"
+min_reader = "0.1"
+classes = ["high-risk", "medium-risk", "low-risk"]
+default_class = "medium-risk"
+note = """
+High-risk use cases transition by 2030-12-31, medium-risk by 2035-12-31, low-risk as
+far as feasible by 2035. The roadmap recommends hybrid schemes.
+"""
+
+[[rule]]
+id = "classical-medium"
+family = ["RSA", "ECDH", "FFDH", "ECDSA", "EdDSA", "DSA"]
+disallowed_after = "2035-12-31"
+cite = "EU roadmap v1.1 (medium-risk use cases by 2035-12-31)"
+
+[[rule]]
+id = "classical-high"
+family = ["RSA", "ECDH", "FFDH", "ECDSA", "EdDSA", "DSA"]
+classes = ["high-risk"]
+disallowed_after = "2030-12-31"
+cite = "EU roadmap v1.1 (high-risk use cases by 2030-12-31)"
+
+[[rule]]
+id = "classical-low"
+family = ["RSA", "ECDH", "FFDH", "ECDSA", "EdDSA", "DSA"]
+classes = ["low-risk"]
+deprecated_after = "2035-12-31"
+cite = "EU roadmap v1.1 (low-risk use cases as far as feasible by 2035)"
+
+[[rule]]
+id = "pqc"
+family = ["ML-KEM", "ML-DSA", "SLH-DSA", "Hybrid-ML-KEM", "Composite-ML-DSA", "LMS", "XMSS"]
+cite = "EU roadmap v1.1 (hybrid schemes recommended)"
+
+[[rule]]
+id = "ntru-prime-hybrid"
+family = ["NTRU-Prime"]
+disallowed_after = "2035-12-31"
+cite = "EU roadmap v1.1 (sntrup761 is not among the NIST algorithms the roadmap names; judged as classical)"

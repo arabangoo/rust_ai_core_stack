@@ -1,0 +1,12 @@
+openssl_conf = default_conf
+
+[default_conf]
+ssl_conf = ssl_sect
+
+[ssl_sect]
+system_default = system_default_sect
+
+[system_default_sect]
+MinProtocol = TLSv1.2
+Groups = X25519MLKEM768:X25519:secp256r1
+SignatureAlgorithms = ECDSA+SHA256:RSA-PSS+SHA256:ed25519:mldsa65

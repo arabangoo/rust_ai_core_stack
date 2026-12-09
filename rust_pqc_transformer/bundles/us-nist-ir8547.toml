@@ -1,0 +1,87 @@
+# Encoding of NIST IR 8547 (final, 2026-10-27) and the FIPS 203/204/205 approvals.
+# This file is this project's reading of the published documents. It is not legal
+# advice, and the documents themselves take precedence.
+
+[bundle]
+id = "us-nist-ir8547"
+version = "2026.12.08"
+title = "NIST transition to post-quantum cryptography standards"
+source = "NIST IR 8547 (final, 2026-10-27); FIPS 203, 204, 205; SP 800-208; FIPS 186-5"
+min_reader = "0.1"
+classes = ["general"]
+default_class = "general"
+note = """
+Quantum-vulnerable public-key algorithms are deprecated after 2030 and disallowed
+after 2035 for both key establishment and digital signatures. Verification of
+signatures that already exist is encoded with the same dates; a site that relies on
+legacy verification beyond them should record an exception with an owner and expiry.
+"""
+
+[[rule]]
+id = "classical-key-establishment"
+family = ["RSA", "ECDH", "FFDH"]
+usage = ["key-establishment"]
+deprecated_after = "2030-12-31"
+disallowed_after = "2035-12-31"
+cite = "NIST IR 8547, section 4 (quantum-vulnerable key establishment)"
+
+[[rule]]
+id = "classical-signature"
+family = ["RSA", "ECDSA", "EdDSA"]
+usage = ["signature"]
+deprecated_after = "2030-12-31"
+disallowed_after = "2035-12-31"
+cite = "NIST IR 8547, section 4 (quantum-vulnerable digital signatures)"
+
+[[rule]]
+id = "dsa-signing"
+family = ["DSA"]
+actions = ["sign", "generate"]
+verdict = "disallowed"
+cite = "FIPS 186-5 (DSA is no longer approved for signature generation)"
+
+[[rule]]
+id = "dsa-verify"
+family = ["DSA"]
+actions = ["verify"]
+deprecated_after = "2023-02-03"
+disallowed_after = "2035-12-31"
+cite = "FIPS 186-5 (verification of existing DSA signatures only); NIST IR 8547 section 4"
+
+[[rule]]
+id = "ml-kem"
+family = ["ML-KEM"]
+cite = "FIPS 203"
+
+[[rule]]
+id = "ml-dsa"
+family = ["ML-DSA"]
+cite = "FIPS 204"
+
+[[rule]]
+id = "slh-dsa"
+family = ["SLH-DSA"]
+cite = "FIPS 205"
+
+[[rule]]
+id = "hybrid-key-establishment"
+family = ["Hybrid-ML-KEM"]
+cite = "NIST IR 8547 (hybrid key establishment with an approved component); RFC 10024"
+
+[[rule]]
+id = "composite-signature"
+family = ["Composite-ML-DSA"]
+cite = "NIST IR 8547 (dual and composite signatures); RFC 10073"
+
+[[rule]]
+id = "stateful-hash-signature"
+family = ["LMS", "XMSS"]
+cite = "SP 800-208"
+
+[[rule]]
+id = "ntru-prime-hybrid"
+family = ["NTRU-Prime"]
+deprecated_after = "2030-12-31"
+disallowed_after = "2035-12-31"
+cite = "NIST IR 8547, section 4 (only the X25519 component is approved and it is quantum-vulnerable)"
+note = "sntrup761 is not a NIST-approved algorithm; the only approved component, X25519, is quantum-vulnerable, so this is judged as classical key establishment"

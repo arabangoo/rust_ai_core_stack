@@ -1,0 +1,99 @@
+# Encoding of the NSA Commercial National Security Algorithm Suite 2.0 for national
+# security systems (CNSA 2.0 FAQ, version 2.2, 2026-10). Not legal advice.
+
+[bundle]
+id = "us-cnsa-2.0"
+version = "2026.12.08"
+title = "NSA CNSA 2.0 for national security systems"
+source = "NSA CNSA 2.0 algorithms and FAQ (version 2.2, 2026-10)"
+min_reader = "0.1"
+classes = ["nss"]
+default_class = "nss"
+note = """
+New acquisitions must be CNSA 2.0 compliant from 2027-01-01 and use of CNSA 2.0 is
+required from 2031-12-31, so classical algorithms are encoded as deprecated after
+2026-12-31 and disallowed after 2031-12-31. CNSA 2.0 does not require hybrids and
+accepts only those NSA specifies; hybrids that contain ML-KEM-1024 are therefore left
+undetermined rather than allowed.
+"""
+
+[[rule]]
+id = "classical-key-establishment"
+family = ["RSA", "ECDH", "FFDH"]
+usage = ["key-establishment"]
+deprecated_after = "2026-12-31"
+disallowed_after = "2031-12-31"
+cite = "CNSA 2.0 FAQ v2.2 (new acquisitions from 2027-01-01, required by 2031-12-31)"
+
+[[rule]]
+id = "classical-signature"
+family = ["RSA", "ECDSA", "EdDSA", "DSA"]
+usage = ["signature"]
+deprecated_after = "2026-12-31"
+disallowed_after = "2031-12-31"
+cite = "CNSA 2.0 FAQ v2.2 (new acquisitions from 2027-01-01, required by 2031-12-31)"
+
+[[rule]]
+id = "ml-kem-1024"
+algorithm = ["ML-KEM-1024"]
+cite = "CNSA 2.0 (ML-KEM-1024)"
+
+[[rule]]
+id = "ml-kem-other"
+algorithm = ["ML-KEM-512", "ML-KEM-768"]
+verdict = "disallowed"
+cite = "CNSA 2.0 (only ML-KEM-1024 is approved)"
+
+[[rule]]
+id = "ml-dsa-87"
+algorithm = ["ML-DSA-87"]
+cite = "CNSA 2.0 (ML-DSA-87)"
+
+[[rule]]
+id = "ml-dsa-other"
+algorithm = ["ML-DSA-44", "ML-DSA-65"]
+verdict = "disallowed"
+cite = "CNSA 2.0 (only ML-DSA-87 is approved)"
+
+[[rule]]
+id = "slh-dsa"
+family = ["SLH-DSA"]
+verdict = "disallowed"
+cite = "CNSA 2.0 (SLH-DSA is not approved)"
+
+[[rule]]
+id = "lms-xmss"
+algorithm = ["HSS-LMS", "XMSS"]
+cite = "CNSA 2.0 (LMS and XMSS for software and firmware signing)"
+
+[[rule]]
+id = "xmssmt"
+algorithm = ["XMSSMT"]
+verdict = "disallowed"
+cite = "CNSA 2.0 (multi-tree XMSS is not approved)"
+
+[[rule]]
+id = "hybrid-with-ml-kem-768"
+algorithm = ["X25519MLKEM768", "SecP256r1MLKEM768", "mlkem768x25519-sha256", "mlkem768nistp256-sha256"]
+verdict = "disallowed"
+cite = "CNSA 2.0 (the post-quantum component ML-KEM-768 is not approved)"
+
+[[rule]]
+id = "hybrid-with-ml-kem-1024"
+algorithm = ["SecP384r1MLKEM1024", "mlkem1024nistp384-sha384"]
+verdict = "unknown"
+cite = "CNSA 2.0 FAQ v2.2 (hybrids are accepted only where NSA specifies them)"
+note = "CNSA 2.0 accepts hybrid key establishment only where NSA specifies it; whether this TLS group qualifies is not determined by this bundle"
+
+[[rule]]
+id = "composite-signature"
+family = ["Composite-ML-DSA"]
+verdict = "unknown"
+cite = "CNSA 2.0 FAQ v2.2 (hybrids are accepted only where NSA specifies them)"
+note = "CNSA 2.0 does not require composite signatures and accepts only NSA-specified ones"
+
+[[rule]]
+id = "ntru-prime-hybrid"
+family = ["NTRU-Prime"]
+verdict = "disallowed"
+cite = "CNSA 2.0 (sntrup761 is not an approved algorithm)"

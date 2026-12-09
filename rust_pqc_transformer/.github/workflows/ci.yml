@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      # Pinned: a new stable clippy must not break the build without notice.
+      # Raise it only after running clippy locally with the same version.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
+          components: clippy, rustfmt
+      - name: Test
+        run: cargo test --locked --features cli
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --features cli -- -D warnings
+      - name: Clippy (Python binding)
+        run: cargo clippy --locked --lib --features python -- -D warnings
+      - name: Robustness, wider search
+        shell: bash
+        env:
+          PQCT_FUZZ_ROUNDS: "300"
+        run: cargo test --locked --release --test robustness
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88.0"
+      - name: Build at the minimum supported Rust version
+        run: cargo build --locked --features cli
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources

@@ -1,0 +1,43 @@
+# Encoding of the UK NCSC migration timelines (version 1.0, 2025-03-20). The NCSC
+# publishes milestones, not per-algorithm prohibitions; this bundle turns the 2031 and
+# 2035 milestones into dates. Not legal advice; the guidance takes precedence.
+
+[bundle]
+id = "uk-ncsc"
+version = "2026.12.08"
+title = "UK NCSC post-quantum migration timelines"
+source = "NCSC, Timelines for migration to post-quantum cryptography (v1.0, 2025-03-20)"
+min_reader = "0.1"
+classes = ["general", "priority"]
+default_class = "general"
+note = """
+2028: discovery and initial plan complete. 2031: highest-priority migration complete
+(class `priority`). 2035: migration complete for all systems (class `general`).
+"""
+
+[[rule]]
+id = "classical-general"
+family = ["RSA", "ECDH", "FFDH", "ECDSA", "EdDSA", "DSA"]
+deprecated_after = "2031-12-31"
+disallowed_after = "2035-12-31"
+cite = "NCSC migration timelines (complete migration by 2035)"
+
+[[rule]]
+id = "classical-priority"
+family = ["RSA", "ECDH", "FFDH", "ECDSA", "EdDSA", "DSA"]
+classes = ["priority"]
+deprecated_after = "2028-12-31"
+disallowed_after = "2031-12-31"
+cite = "NCSC migration timelines (highest-priority migration by 2031)"
+
+[[rule]]
+id = "pqc"
+family = ["ML-KEM", "ML-DSA", "SLH-DSA", "Hybrid-ML-KEM", "Composite-ML-DSA", "LMS", "XMSS"]
+cite = "NCSC migration timelines (NIST post-quantum algorithms)"
+
+[[rule]]
+id = "ntru-prime-hybrid"
+family = ["NTRU-Prime"]
+deprecated_after = "2031-12-31"
+disallowed_after = "2035-12-31"
+cite = "NCSC migration timelines (sntrup761 is not an NCSC-recommended algorithm; judged as classical)"

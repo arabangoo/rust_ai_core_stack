@@ -1,0 +1,62 @@
+# Encoding of Executive Order 14412 (2026-06-22) and OMB M-26-15 (2026-06-24) for
+# high-value assets and high-impact federal systems. National security systems are
+# covered by `us-cnsa-2.0` instead. Not legal advice; the documents take precedence.
+
+[bundle]
+id = "us-federal-hva"
+version = "2026.12.08"
+title = "US federal high-value and high-impact systems"
+source = "Executive Order 14412; OMB M-26-15; NIST IR 8547 (final, 2026-10-27)"
+min_reader = "0.1"
+classes = ["high-value"]
+default_class = "high-value"
+
+[[rule]]
+id = "classical-key-establishment"
+family = ["RSA", "ECDH", "FFDH"]
+usage = ["key-establishment"]
+disallowed_after = "2030-12-31"
+cite = "EO 14412 and OMB M-26-15 (post-quantum key establishment by 2030-12-31)"
+
+[[rule]]
+id = "classical-signature"
+family = ["RSA", "ECDSA", "EdDSA", "DSA"]
+usage = ["signature"]
+disallowed_after = "2031-12-31"
+cite = "EO 14412 and OMB M-26-15 (post-quantum digital signatures by 2031-12-31)"
+
+[[rule]]
+id = "ml-kem"
+family = ["ML-KEM"]
+cite = "FIPS 203"
+
+[[rule]]
+id = "ml-dsa"
+family = ["ML-DSA"]
+cite = "FIPS 204"
+
+[[rule]]
+id = "slh-dsa"
+family = ["SLH-DSA"]
+cite = "FIPS 205"
+
+[[rule]]
+id = "hybrid-key-establishment"
+family = ["Hybrid-ML-KEM"]
+cite = "NIST IR 8547 (hybrid key establishment); RFC 10024"
+
+[[rule]]
+id = "composite-signature"
+family = ["Composite-ML-DSA"]
+cite = "NIST IR 8547 (dual and composite signatures); RFC 10073"
+
+[[rule]]
+id = "stateful-hash-signature"
+family = ["LMS", "XMSS"]
+cite = "SP 800-208"
+
+[[rule]]
+id = "ntru-prime-hybrid"
+family = ["NTRU-Prime"]
+disallowed_after = "2030-12-31"
+cite = "EO 14412 and OMB M-26-15 (sntrup761 is not NIST-approved; judged as classical key establishment)"
