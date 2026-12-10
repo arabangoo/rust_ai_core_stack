@@ -41,7 +41,15 @@ fn judge(
         "report" => {
             return Ok(crate::report::markdown(collected_at, &observations, &verdicts, &bundle, &ctx));
         }
-        other => return Err(err(format!("output must be json, cbom or report, not `{other}`"))),
+        "plan" | "plan-report" | "patch" => {
+            let p = crate::plan::build(&observations, &verdicts, &bundle, &ctx, &|p| std::fs::read(p).ok());
+            return match output {
+                "plan-report" => Ok(crate::plan::markdown(&p, &bundle, &ctx)),
+                "patch" => Ok(p.patch),
+                _ => serde_json::to_string(&p).map_err(err),
+            };
+        }
+        other => return Err(err(format!("output must be json, cbom, report, plan, plan-report or patch, not `{other}`"))),
     };
     serde_json::to_string(&doc).map_err(err)
 }

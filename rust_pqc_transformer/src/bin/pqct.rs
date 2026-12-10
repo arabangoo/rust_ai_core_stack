@@ -1,11 +1,11 @@
-//! `pqct`: offline post-quantum transition inventory and policy judgement.
+//! `pqct`: offline post-quantum transition engine: inventory, policy judgement and remediation plan.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use rust_pqc_transformer::{
-    bundles, cbom, exit, exit_code,
+    bundles, cbom, exit, exit_code, plan,
     policy::{self, Bundle, EvalContext},
     registry, report,
     scan::{self, ScanOptions},
@@ -13,7 +13,7 @@ use rust_pqc_transformer::{
 };
 
 #[derive(Parser)]
-#[command(name = "pqct", version, about = "Post-quantum transition inventory and policy judgement, offline")]
+#[command(name = "pqct", version, about = "Post-quantum transition engine: inventory, policy judgement and remediation plan, offline")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -36,12 +36,18 @@ struct Judgement {
     /// Write a CycloneDX 1.7 CBOM here.
     #[arg(long)]
     cbom: Option<PathBuf>,
-    /// Write the Markdown report here. Without --cbom, --report or --json the report goes to stdout.
+    /// Write the Markdown report here. Without --cbom, --report, --json, --plan or --patch the report goes to stdout.
     #[arg(long)]
     report: Option<PathBuf>,
-    /// Write observations and verdicts as JSON here.
+    /// Write observations and verdicts as JSON here. With --plan or --patch it also holds the plan.
     #[arg(long)]
     json: Option<PathBuf>,
+    /// Write the remediation plan (Markdown) here. Nothing is changed on disk.
+    #[arg(long)]
+    plan: Option<PathBuf>,
+    /// Write the proposed edits as a unified diff here, for `patch -p0`. Nothing is changed on disk.
+    #[arg(long)]
+    patch: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -176,13 +182,21 @@ fn judge_and_write(collected_at: &str, observations: Vec<Observation>, j: &Judge
     };
     let ctx = EvalContext { at: Date::parse(&j.at)?, system_class: class, exceptions };
     let verdicts = policy::evaluate(&observations, &bundle, &ctx);
+    let remediation = (j.plan.is_some() || j.patch.is_some())
+        .then(|| plan::build(&observations, &verdicts, &bundle, &ctx, &|p| std::fs::read(p).ok()));
 
+    if let (Some(p), Some(r)) = (&j.plan, &remediation) {
+        std::fs::write(p, plan::markdown(r, &bundle, &ctx))?;
+    }
+    if let (Some(p), Some(r)) = (&j.patch, &remediation) {
+        std::fs::write(p, &r.patch)?;
+    }
     if let Some(p) = &j.cbom {
         let doc = cbom::export(collected_at, &observations, &verdicts, &bundle, &ctx);
         std::fs::write(p, serde_json::to_string_pretty(&doc)? + "\n")?;
     }
     if let Some(p) = &j.json {
-        let doc = serde_json::json!({
+        let mut doc = serde_json::json!({
             "collected_at": collected_at,
             "policy": bundle.reference(),
             "evaluated_at": ctx.at,
@@ -191,12 +205,15 @@ fn judge_and_write(collected_at: &str, observations: Vec<Observation>, j: &Judge
             "verdicts": verdicts,
             "exit_code": exit_code(&verdicts),
         });
+        if let Some(r) = &remediation {
+            doc["plan"] = serde_json::to_value(&r.items)?;
+        }
         std::fs::write(p, serde_json::to_string_pretty(&doc)? + "\n")?;
     }
     let text = report::markdown(collected_at, &observations, &verdicts, &bundle, &ctx);
     match &j.report {
         Some(p) => std::fs::write(p, text)?,
-        None if j.cbom.is_none() && j.json.is_none() => print!("{text}"),
+        None if j.cbom.is_none() && j.json.is_none() && remediation.is_none() => print!("{text}"),
         None => {}
     }
     Ok(exit_code(&verdicts))

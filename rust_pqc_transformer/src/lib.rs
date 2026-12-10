@@ -1,6 +1,6 @@
-//! rust_pqc_transformer: post-quantum transition inventory and policy judgement.
+//! rust_pqc_transformer: post-quantum transition engine.
 //!
-//! The crate does three things and nothing else:
+//! The crate does four things and nothing else:
 //!
 //! 1. [`scan`] reads certificate files and TLS configuration files offline and records
 //!    [`Observation`]s. It never opens private keys or key stores.
@@ -8,6 +8,9 @@
 //!    at an evaluation date the caller passes in. The engine never reads the clock.
 //! 3. [`cbom`] and [`report`] turn observations and verdicts into a CycloneDX 1.7
 //!    cryptography bill of materials and a human-readable report.
+//! 4. [`plan`] turns verdicts into a remediation plan: proposed one-line edits that put a
+//!    hybrid ML-KEM key exchange first, as a patch, with the checks to run around it.
+//!    It proposes and never writes.
 //!
 //! It does not implement or call any cryptographic algorithm.
 
@@ -16,6 +19,7 @@ pub mod cbom;
 pub mod date;
 pub mod error;
 pub mod observation;
+pub mod plan;
 pub mod policy;
 pub mod registry;
 pub mod report;

@@ -5,6 +5,32 @@ All notable changes to this project are recorded here. Versions follow
 
 ## Unreleased
 
+## 0.2.0
+
+The engine now proposes the change, not only the finding. It still writes nothing.
+
+- Remediation plan (`plan` module). Every verdict other than `allowed` and
+  `exception` becomes an `edit`, `review` or `manual` item with the location, the
+  flagged algorithms, the standard, what the server needs, and commands to run before
+  and after the change.
+- Key-exchange edits for nginx, Apache httpd, HAProxy, `openssl.cnf`, `java.security`
+  and OpenSSH `KexAlgorithms`. The replacement is the first hybrid ML-KEM group or SSH
+  method that the same bundle allows at the same date (`X25519MLKEM768` and
+  `mlkem768x25519-sha256` under NIST IR 8547, `MLKEM1024` for TLS under CNSA 2.0, and
+  none for SSH and Java there). It goes in front of the existing list, which stays as
+  fallbacks, in the list's own separator style, including the OpenSSL 3.5 tuple form.
+  A TLS protocol line without TLS 1.3 gets TLS 1.3 added.
+- All edits as one unified diff for `patch -p0`, with CRLF line endings and a missing
+  final newline preserved.
+- An edit is proposed only when the file still has the digest recorded at scan time.
+  Observations without a digest, such as those read from a CBOM, get `manual` items.
+- Group lists written as `DEFAULT` are flagged with CVE-2026-2673 (OpenSSL 3.5 before
+  3.5.6 and 3.6 before 3.6.2).
+- CLI: `--plan <FILE>` (Markdown) and `--patch <FILE>` on `pqct scan` and `pqct judge`.
+- Python: `output="plan"`, `"plan-report"` and `"patch"`; type stubs updated.
+- Tests: `tests/plan.rs` (9) and unit tests for locating directives, list separators
+  and diff hunks.
+
 ## 0.1.1
 
 - Update `serde`, `serde_core` and `serde_derive` from 1.0.229 to 1.0.230.
