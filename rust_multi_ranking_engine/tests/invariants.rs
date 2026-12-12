@@ -13,11 +13,18 @@ use std::collections::{HashMap, HashSet};
 
 use common::{authority, corpus, fingerprint, relevance, Doc, Expensive, Lcg, Unit};
 use rust_multi_ranking_engine::{
-    constraint, Budget, Coverage, Engine, Fusion, MissingPolicy, Outcome, Rejections,
+    constraint, Budget, Coverage, Engine, Fusion, FusionInput, MissingPolicy, Outcome, Rejections,
 };
 
 /// 고정된 지문. 값을 바꾸려면 왜 바뀌어도 되는지를 먼저 설명할 수 있어야 한다.
-const FINGERPRINT_7_300_8: &str = "35:0.043785;157:0.043445;50:0.042621;38:0.041100;271:0.040770;177:0.040680;241:0.040250;180:0.039774;|0/14/14/0/42/222";
+///
+/// 0.2 판에서 한 번 바꿨다. `cross_encoder` 축이 1.0 에서 포화되어 동점이 여럿 생기는데,
+/// 0.1 판은 그 동점을 식별자로 갈라 작은 식별자에게 높은 순위를 줬다. 0.2 판은 동점
+/// 구간의 역수 평균을 모두에게 같이 준다. 풀과 탈락 집계는 그대로이고 융합 점수와 순서만
+/// 달라졌다. 0.1 판 값은
+/// `35:0.043785;157:0.043445;50:0.042621;38:0.041100;271:0.040770;177:0.040680;241:0.040250;180:0.039774;|0/14/14/0/42/222`
+/// 였다.
+const FINGERPRINT_7_300_8: &str = "157:0.043306;35:0.042479;271:0.042350;50:0.041803;241:0.041303;177:0.040680;180:0.040055;38:0.040041;|0/14/14/0/42/222";
 
 /// 시험 대상 설정. 모든 불변식 검사가 이 하나를 공유한다.
 fn engine(k: u32) -> Engine<Doc> {
@@ -83,6 +90,15 @@ fn arrival_order_does_not_change_the_result() {
 #[test]
 fn the_fingerprint_is_pinned() {
     let out = run(7, 300, 8);
+    // 지문을 바꾼 이유(동점 구간)가 이 입력에 실제로 있는지 확인해 둔다.
+    assert!(
+        out.ranked.iter().any(|r| r
+            .fusion
+            .terms
+            .iter()
+            .any(|t| matches!(t.input, FusionInput::TiedRank { .. }))),
+        "이 입력에는 동점 구간이 있어야 한다"
+    );
     // 이 리터럴이 결정성 불변식의 실물이다. 기본 빌드와 `--features parallel` 빌드,
     // 그리고 RAYON_NUM_THREADS 를 1 부터 16 까지 바꾼 실행이 전부 이 값을 내야 한다.
     assert_eq!(
@@ -411,7 +427,7 @@ fn two_hundred_random_rounds_hold_all_four_invariants() {
         // 절단선 여유는 음수가 될 수 없다. 탐욕이 마지막 자리에 고른 것은 그 시점에
         // 다툰 것들 중 가장 나은 것이었기 때문이다. 목적함수가 걸려도 마찬가지다 --
         // 잣대가 선택기가 쓴 기준(총 이득)이라 같은 저울에서 비교된다.
-        if let Some(margin) = out.selection.cut_margin {
+        if let Some(margin) = out.selection.cut_margin.value() {
             assert!(margin >= -1e-6, "round {round}: 절단선 여유 {margin}");
         }
     }

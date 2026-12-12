@@ -8,7 +8,8 @@ mod common;
 
 use common::{authority, corpus, relevance, Batched, Doc, Expensive, Unbounded, Unit};
 use rust_multi_ranking_engine::{
-    Budget, Engine, Error, Fusion, MissingPolicy, Normalizer, ScoreScale, ScorerExt, ScorerId,
+    AdmissionPolicy, Budget, Engine, Error, Fusion, MissingPolicy, Normalizer, ScoreScale,
+    ScorerExt, ScorerId,
 };
 
 // ── 척도 판정 ─────────────────────────────────────────────────────
@@ -177,9 +178,10 @@ fn a_zero_pool_multiplier_is_an_error() {
 
 // ── 승인 채점기 ───────────────────────────────────────────────────
 
-/// 순위 융합에서 승인 채점기를 지정하지 않으면 첫 싼 축이 쓰이고 그 사실이 기록에 남는다.
+/// 순위 융합에서 절단 정책을 지정하지 않으면 축마다 따로 자르고(0.2 판부터), 그 정책이
+/// 기록에 남는다. 싼 축이 둘이라 한 채점기로 자른 것이 아니므로 승인 채점기는 없다.
 #[test]
-fn the_admission_scorer_is_recorded_even_when_it_was_chosen_for_you() {
+fn the_admission_policy_is_recorded_even_when_it_was_chosen_for_you() {
     let out = Engine::new()
         .scorer(Unit("relevance", relevance))
         .scorer(Unit("authority", authority))
@@ -188,6 +190,23 @@ fn the_admission_scorer_is_recorded_even_when_it_was_chosen_for_you() {
         .run(corpus(8, 100))
         .unwrap();
 
+    assert_eq!(out.trace.admission_policy, AdmissionPolicy::PerAxis);
+    assert_eq!(out.trace.admission_scorer, None);
+}
+
+/// 0.1 판의 동작(첫 싼 축 하나로 자르기)은 정책으로 고를 수 있고, 무엇을 골랐는지 남는다.
+#[test]
+fn the_first_cheap_policy_records_the_scorer_it_picked() {
+    let out = Engine::new()
+        .scorer(Unit("relevance", relevance))
+        .scorer(Unit("authority", authority))
+        .fuse(Fusion::rrf())
+        .admission_policy(AdmissionPolicy::FirstCheap)
+        .budget(Budget::TopK(3))
+        .run(corpus(8, 100))
+        .unwrap();
+
+    assert_eq!(out.trace.admission_policy, AdmissionPolicy::FirstCheap);
     assert_eq!(
         out.trace.admission_scorer,
         Some(ScorerId::new("relevance")),

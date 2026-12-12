@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
+use std::sync::Arc;
 
 /// 제약 식별자. 탈락 사유와 감사 출력에 그대로 실린다.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -81,15 +82,28 @@ pub trait SetConstraint<C>: Sync {
 /// **더하는 것을 막는 상한**만 표현할 수 있고, 하한은 항상 참을 돌려주게 되기 때문이다.
 /// 그래서 별도 개념으로 분리했다.
 ///
-/// 하한은 탐욕이 끝난 뒤 **교체**로 채운다. 조건을 만족하는 미선택 후보 중 가장 점수가
+/// 술어 하한은 탐욕이 끝난 뒤 **교체**로 채운다. 조건을 만족하는 미선택 후보 중 가장 점수가
 /// 높은 것을, 조건을 만족하지 않는 선택된 후보 중 가장 점수가 낮은 것과 바꾼다.
 /// 앞서 충족한 하한을 보존하고 최종 집합의 모든 하한을 재검사한다.
 /// 단일 교체로 찾지 못하면 오류를 반환하며, 해가 없음을 증명하지는 않는다.
 /// 실제 교체가 일어나면 [`Selection::exact`](crate::Selection::exact) 는 거짓이 된다.
+///
+/// 하한이 **서로 겹치지 않는 그룹**(같은 그룹 키의 서로 다른 값)에 걸린다면
+/// [`GroupQuota`] 를 쓰는 편이 낫다. 교체 없이 탐욕 단계에서 하한을 지키므로
+/// 최적성 선언과 보장 계수가 유지된다.
 pub struct Requirement<C> {
     id: ConstraintId,
-    predicate: Box<dyn Fn(&C) -> bool + Sync>,
+    test: Test<C>,
     at_least: usize,
+}
+
+/// 후보를 그룹 번호로 가르는 함수. 할당량과 그 할당량에서 바꾼 하한이 함께 쥔다.
+type Classifier<C> = Arc<dyn Fn(&C) -> Option<usize> + Send + Sync>;
+
+/// 요구 조건의 판정 방식. 그룹 할당량을 술어로 바꿀 때 분류 함수를 그대로 나눠 쓰려고 둘로 둔다.
+enum Test<C> {
+    Predicate(Box<dyn Fn(&C) -> bool + Sync>),
+    Group(Classifier<C>, usize),
 }
 
 impl<C> Requirement<C> {
@@ -101,7 +115,7 @@ impl<C> Requirement<C> {
     ) -> Self {
         Requirement {
             id: id.into(),
-            predicate: Box::new(predicate),
+            test: Test::Predicate(Box::new(predicate)),
             at_least: n,
         }
     }
@@ -118,7 +132,132 @@ impl<C> Requirement<C> {
 
     /// 이 후보가 조건을 만족하는가.
     pub fn satisfied_by(&self, c: &C) -> bool {
-        (self.predicate)(c)
+        match &self.test {
+            Test::Predicate(f) => f(c),
+            Test::Group(classify, i) => classify(c) == Some(*i),
+        }
+    }
+}
+
+/// 그룹 키 하나의 값마다 최소 개수를 거는 할당량.
+///
+/// 예를 들어 출처가 `news` 인 것 2 개 이상, `paper` 인 것 1 개 이상. 그룹은 한 키의 서로
+/// 다른 값이라 겹치지 않는다. 이 구조가 중요하다.
+///
+/// # 왜 교체가 아니라 탐욕 단계에서 지키는가
+///
+/// 개수 `k` 와 그룹별 하한 `l_c` 가 있을 때, 집합 `S` 가 하한을 채우는 크기 `k` 집합으로
+/// **확장 가능**하다는 조건은 `Σ_c max(|S ∩ V_c|, l_c) <= k` 이다(하한이 없는 그룹은
+/// `l_c = 0`). El Halabi 외(NeurIPS 2020) Lemma 4.1 은 이런 확장 가능 집합족이 매트로이드임을
+/// 보였다. 그래서 탐욕이 이 조건을 지키며 고르면 교체가 필요 없고, 모듈러 목적함수면
+/// 정확, 서브모듈러면 `1/2` 가 그대로 남는다.
+///
+/// 엔진은 할당량이 하나이고 술어 [`Requirement`] 가 없으며 예산이 개수형일 때 이 경로를 탄다.
+/// 그 밖의 조합에서는 그룹마다 술어 하한으로 바꿔 교체 경로로 넘기고, 보장도 그 경로를 따른다.
+pub struct GroupQuota<C> {
+    id: ConstraintId,
+    labels: Vec<String>,
+    minimums: Vec<usize>,
+    classify: Classifier<C>,
+}
+
+impl<C> GroupQuota<C> {
+    /// 그룹 키를 뽑는 함수와 `(그룹 값, 최소 개수)` 목록으로 할당량을 만든다.
+    ///
+    /// ```
+    /// use rust_multi_ranking_engine::GroupQuota;
+    /// struct Doc { source: &'static str }
+    /// let q = GroupQuota::new("mix", |d: &Doc| d.source, [("news", 2), ("paper", 1)]);
+    /// assert_eq!(q.total_minimum(), 3);
+    /// ```
+    pub fn new<K, F, I>(id: impl Into<ConstraintId>, key: F, minimums: I) -> Self
+    where
+        K: PartialEq + fmt::Display + Send + Sync + 'static,
+        F: Fn(&C) -> K + Send + Sync + 'static,
+        I: IntoIterator<Item = (K, usize)>,
+    {
+        let (values, minimums): (Vec<K>, Vec<usize>) = minimums.into_iter().unzip();
+        let labels = values.iter().map(|v| v.to_string()).collect();
+        GroupQuota {
+            id: id.into(),
+            labels,
+            minimums,
+            classify: Arc::new(move |c: &C| {
+                let k = key(c);
+                values.iter().position(|v| *v == k)
+            }),
+        }
+    }
+
+    /// 분류 함수를 직접 받는 저수준 생성자. `classify` 는 후보가 속한 그룹의 색인
+    /// (`groups` 안의 위치)을 돌려주고, 하한이 걸린 그룹이 아니면 `None` 을 돌려준다.
+    ///
+    /// 그룹 값이 `Display` 를 구현하지 않는 경우나 바인딩 계층에서 쓴다.
+    pub fn with_classifier(
+        id: impl Into<ConstraintId>,
+        groups: Vec<(String, usize)>,
+        classify: impl Fn(&C) -> Option<usize> + Send + Sync + 'static,
+    ) -> Self {
+        let (labels, minimums) = groups.into_iter().unzip();
+        GroupQuota {
+            id: id.into(),
+            labels,
+            minimums,
+            classify: Arc::new(classify),
+        }
+    }
+
+    /// 이 할당량의 식별자.
+    pub fn id(&self) -> ConstraintId {
+        self.id.clone()
+    }
+
+    /// 하한이 걸린 그룹 수.
+    pub fn len(&self) -> usize {
+        self.minimums.len()
+    }
+
+    /// 하한이 걸린 그룹이 없는가.
+    pub fn is_empty(&self) -> bool {
+        self.minimums.is_empty()
+    }
+
+    /// `i` 번째 그룹의 이름.
+    pub fn label(&self, i: usize) -> &str {
+        &self.labels[i]
+    }
+
+    /// `i` 번째 그룹의 최소 개수.
+    pub fn minimum(&self, i: usize) -> usize {
+        self.minimums[i]
+    }
+
+    /// 하한의 합.
+    pub fn total_minimum(&self) -> usize {
+        self.minimums.iter().sum()
+    }
+
+    /// 후보가 속한 그룹의 색인. 하한이 걸린 그룹이 아니면 `None`.
+    pub fn group_of(&self, c: &C) -> Option<usize> {
+        (self.classify)(c)
+    }
+
+    /// 오류와 감사 출력에 쓰는 그룹별 식별자. `할당량식별자=그룹값`.
+    pub fn group_id(&self, i: usize) -> String {
+        format!("{}={}", self.id, self.labels[i])
+    }
+}
+
+impl<C> GroupQuota<C> {
+    /// 그룹마다 술어 하한으로 바꾼다. 확장 가능 탐욕을 쓸 수 없는 조합에서 쓴다.
+    pub(crate) fn to_requirements(&self) -> Vec<Requirement<C>> {
+        (0..self.len())
+            .map(|i| Requirement {
+                id: ConstraintId::new(self.group_id(i)),
+                test: Test::Group(Arc::clone(&self.classify), i),
+                at_least: self.minimums[i],
+            })
+            .collect()
     }
 }
 
@@ -412,6 +551,23 @@ mod tests {
         assert!(c.allows(&doc("x", 0.0, 0.5)));
         assert!(!c.allows(&doc("x", 0.0, 0.1)));
         assert_eq!(c.id().as_str(), "min_authority");
+    }
+
+    #[test]
+    fn a_quota_classifies_into_its_listed_groups_only() {
+        let q = GroupQuota::new("mix", |d: &Doc| d.source, [("news", 2), ("paper", 1)]);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.total_minimum(), 3);
+        assert_eq!(q.group_of(&doc("news", 0.0, 1.0)), Some(0));
+        assert_eq!(q.group_of(&doc("paper", 0.0, 1.0)), Some(1));
+        assert_eq!(q.group_of(&doc("blog", 0.0, 1.0)), None);
+        assert_eq!(q.group_id(0), "mix=news");
+
+        let reqs = q.to_requirements();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[1].needed(), 1);
+        assert!(reqs[1].satisfied_by(&doc("paper", 0.0, 1.0)));
+        assert!(!reqs[1].satisfied_by(&doc("news", 0.0, 1.0)));
     }
 
     #[test]

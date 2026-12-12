@@ -48,7 +48,36 @@ fn conflicting_requirements_return_an_error() {
         .require(Requirement::at_least("B", 1, |d: &Doc| d.source == "B"))
         .run(documents())
         .unwrap_err();
-    assert!(matches!(err, Error::InfeasibleRequirement { id, .. } if id == "B"));
+    // 술어 둘은 서로 겹칠 수도 있으므로 엔진은 불가능을 증명하지 못한다. 교체 탐색이
+    // 실패했다는 것과 해가 없다는 것은 다른 사건이라 오류도 따로 낸다(0.2 판부터).
+    assert!(
+        matches!(&err, Error::RequirementRepairFailed { id, .. } if id == "B"),
+        "{err:?}"
+    );
+}
+
+/// 같은 상황을 서로 겹치지 않는 그룹 할당량으로 걸면 하한 합(2)이 K(1)를 넘으므로
+/// 엔진이 고르기 전에 불가능을 증명한다.
+#[test]
+fn a_quota_whose_minimums_exceed_k_is_proved_infeasible() {
+    let err = Engine::new()
+        .scorer(Unit("score", relevance))
+        .fuse(Fusion::weighted_sum())
+        .budget(Budget::TopK(1))
+        .quota(GroupQuota::new(
+            "source",
+            |d: &Doc| d.source,
+            [("A", 1), ("B", 1)],
+        ))
+        .run(documents())
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            Error::InfeasibleRequirement { id, needed: 2, available: 1 } if id == "source"
+        ),
+        "{err:?}"
+    );
 }
 
 #[test]

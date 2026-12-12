@@ -96,6 +96,9 @@ pub trait Scorer<C>: Sync {
     fn cost(&self) -> ScorerCost;
 
     /// 후보에게 점수를 매긴다. 값을 낼 수 없으면 `None`.
+    ///
+    /// 싼 축은 1단계에서 후보 묶음(64개)마다 축 하나씩 이어서 불린다. 한 후보의 모든 축을
+    /// 끝내고 다음 후보로 가는 순서가 아니므로, 호출 순서에 기대는 내부 상태를 두지 않는다.
     fn score(&self, c: &C) -> Option<f32>;
 
     /// 여러 후보를 한 번에 채점한다.
@@ -115,6 +118,33 @@ pub trait Scorer<C>: Sync {
     /// 덩어리별 결과를 색인 순서로 다시 모으므로 결정성은 유지된다.
     fn score_batch(&self, candidates: &[&C]) -> Vec<Option<f32>> {
         candidates.iter().map(|c| self.score(c)).collect()
+    }
+
+    /// 이 채점기가 [`upper_bound`](Self::upper_bound) 를 구현했는가. 기본값은 거짓이다.
+    ///
+    /// 엔진은 등록할 때 한 번만 묻는다. 거짓이면 `upper_bound` 를 부르지 않는다.
+    fn has_upper_bound(&self) -> bool {
+        false
+    }
+
+    /// 이 후보가 받을 수 있는 점수의 상한을 [`score`](Self::score) 보다 싸게 낸다.
+    ///
+    /// 싼 축의 채점조차 공짜가 아닐 때 쓴다. 긴 벡터의 내적 대신 노름으로 낸 상한, 역색인의
+    /// 블록 최댓값 같은 것이다. 1단계는 절단선이 정해진 뒤부터 이 상한으로 만든 절단 키가
+    /// 절단선에 못 미치는 후보를 채점하지 않고 떨어뜨린다. 데이터베이스가 상위 N 질의의
+    /// 문턱을 스캔 쪽으로 내려보내는 것과 같은 생각이다.
+    ///
+    /// # 계약
+    ///
+    /// `score(c)` 가 `Some(v)` 를 돌려줄 후보라면 `upper_bound(c)` 는 `None` 이거나 `v` 이상의
+    /// 값이어야 한다. **이 약속이 깨지면 풀에 들어가야 할 후보가 조용히 빠진다.** 엔진은
+    /// 확인하지 못한다. 상한을 모르는 후보에는 `None` 을 돌려주면 그 후보는 평소대로 채점된다.
+    ///
+    /// 이렇게 떨어진 후보는 채점기 호출 수에 잡히지 않고, 탈락 사유는 결측 여부와 무관하게
+    /// [`RejectReason::OutOfPool`](crate::RejectReason::OutOfPool) 이다. 몇 개였는지는
+    /// [`RunTrace::bound_skipped`](crate::RunTrace::bound_skipped) 에 남는다.
+    fn upper_bound(&self, _c: &C) -> Option<f32> {
+        None
     }
 }
 
@@ -223,6 +253,15 @@ impl<C, S: Scorer<C>> Scorer<C> for Normalized<S> {
             .into_iter()
             .map(|v| v.map(|x| self.normalizer.apply(x)))
             .collect()
+    }
+
+    fn has_upper_bound(&self) -> bool {
+        self.inner.has_upper_bound()
+    }
+
+    /// 정규화기는 모두 단조 증가이므로 상한에 같은 변환을 걸면 상한이 유지된다.
+    fn upper_bound(&self, c: &C) -> Option<f32> {
+        self.inner.upper_bound(c).map(|v| self.normalizer.apply(v))
     }
 }
 

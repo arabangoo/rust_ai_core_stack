@@ -58,11 +58,13 @@ use pyo3::types::{PyDict, PyList, PyModule, PySequence};
 
 use crate::budget::Budget;
 use crate::candidate::{Candidate, CandidateId};
-use crate::constraint::{self, ConstraintId, Requirement, SetConstraint, UnaryConstraint};
-use crate::engine::{Engine as CoreEngine, DEFAULT_POOL_MULTIPLIER};
+use crate::constraint::{
+    self, ConstraintId, GroupQuota, Requirement, SetConstraint, UnaryConstraint,
+};
+use crate::engine::{AdmissionPolicy, Engine as CoreEngine, DEFAULT_POOL_MULTIPLIER};
 use crate::error::Error;
 use crate::evidence::{RejectReason, Rejections};
-use crate::fuse::{Fusion, FusionInput, MissingPolicy, DEFAULT_RRF_K};
+use crate::fuse::{Fusion, FusionInput, MissingPolicy, PoolNorm, DEFAULT_RRF_K};
 use crate::objective::Coverage;
 use crate::score::{Normalizer, ScoreScale, Scorer, ScorerCost, ScorerId};
 
@@ -75,9 +77,10 @@ create_exception!(
 
 fn to_py_err(e: Error) -> PyErr {
     match e {
-        Error::InfeasibleRequirement { .. } | Error::BatchLengthMismatch { .. } => {
-            EngineError::new_err(e.to_string())
-        }
+        Error::InfeasibleRequirement { .. }
+        | Error::RequirementRepairFailed { .. }
+        | Error::BatchLengthMismatch { .. }
+        | Error::DuplicateCandidate(_) => EngineError::new_err(e.to_string()),
         other => PyValueError::new_err(other.to_string()),
     }
 }
@@ -301,6 +304,41 @@ struct RequireSpec {
     id: String,
 }
 
+/// 그룹 할당량 하나. 후보의 `groups[key]` 값으로 그룹을 가른다.
+struct QuotaSpec {
+    key: String,
+    id: String,
+    minimums: Vec<(String, usize)>,
+}
+
+fn parse_minimums(minimums: &Bound<'_, PyAny>) -> PyResult<Vec<(String, usize)>> {
+    if let Ok(map) = minimums.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(map.len());
+        for (k, v) in map.iter() {
+            out.push((k.str()?.extract::<String>()?, v.extract::<usize>()?));
+        }
+        return Ok(out);
+    }
+    minimums.extract().map_err(|_| {
+        PyValueError::new_err(
+            "minimums 는 {'그룹값': 하한} 사전이거나 [('그룹값', 하한)] 목록이어야 한다",
+        )
+    })
+}
+
+fn parse_admission(name: &str) -> PyResult<AdmissionPolicy> {
+    match name {
+        "per_axis" => Ok(AdmissionPolicy::PerAxis),
+        "first_cheap" => Ok(AdmissionPolicy::FirstCheap),
+        "streaming_fusion" => Ok(AdmissionPolicy::StreamingFusion),
+        "all" => Ok(AdmissionPolicy::All),
+        other => Err(PyValueError::new_err(format!(
+            "절단 정책은 'per_axis', 'first_cheap', 'streaming_fusion', 'all' 중 하나여야 한다. \
+             받은 값 '{other}'. 축 하나로 자르려면 admission(axis) 를 쓴다"
+        ))),
+    }
+}
+
 fn parse_scale(s: &str) -> PyResult<ScoreScale> {
     match s {
         "unit" => Ok(ScoreScale::Unit),
@@ -374,13 +412,16 @@ pub struct PyEngine {
     axes: Vec<AxisSpec>,
     groups: Vec<GroupSpec>,
     requires: Vec<RequireSpec>,
+    quotas: Vec<QuotaSpec>,
     unary_min: Vec<(String, String, f32)>,
     max_total: Option<(String, usize)>,
     fusion: Fusion,
+    pool_norms: Vec<(String, PoolNorm)>,
     missing: MissingPolicy,
     budget: Budget,
     coverage: bool,
-    admission: Option<String>,
+    one_guess: bool,
+    admission: Option<AdmissionPolicy>,
     pool_multiplier: u32,
     threshold: Option<f32>,
     rejections: Rejections,
@@ -395,12 +436,15 @@ impl PyEngine {
             axes: Vec::new(),
             groups: Vec::new(),
             requires: Vec::new(),
+            quotas: Vec::new(),
             unary_min: Vec::new(),
             max_total: None,
             fusion: Fusion::default(),
+            pool_norms: Vec::new(),
             missing: MissingPolicy::default(),
             budget: Budget::default(),
             coverage: false,
+            one_guess: false,
             admission: None,
             pool_multiplier: DEFAULT_POOL_MULTIPLIER,
             threshold: None,
@@ -449,18 +493,29 @@ impl PyEngine {
     /// 융합 방식을 고른다. `"rrf"`, `"weighted_sum"`, `"max"` 중 하나.
     ///
     /// `weights` 는 `{"축이름": 가중치}` 사전이거나 `[("축이름", 가중치)]` 목록이다.
-    /// 주지 않으면 모든 축이 1.0 이다.
-    #[pyo3(signature = (method, *, k=None, weights=None))]
+    /// 주지 않으면 모든 축이 1.0 이다. `"rrf"` 에서도 쓸 수 있고, 축마다 `w / (k + r)` 이 된다.
+    ///
+    /// `axis_k` 는 `"rrf"` 에서 축마다 `k` 를 따로 줄 때 쓴다. 모양은 `weights` 와 같고,
+    /// 여기 없는 축은 `k` 를 쓴다.
+    #[pyo3(signature = (method, *, k=None, weights=None, axis_k=None))]
     fn fuse(
         &mut self,
         method: &str,
         k: Option<f32>,
         weights: Option<&Bound<'_, PyAny>>,
+        axis_k: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<()> {
+        if axis_k.is_some() && method != "rrf" {
+            return Err(PyValueError::new_err(
+                "axis_k 는 fuse('rrf') 에서만 쓸 수 있다",
+            ));
+        }
         self.fusion = match method {
-            "rrf" => Fusion::Rrf {
-                k: k.unwrap_or(DEFAULT_RRF_K),
-            },
+            "rrf" => Fusion::rrf_per_axis(
+                k.unwrap_or(DEFAULT_RRF_K),
+                parse_weights(weights)?,
+                parse_weights(axis_k)?,
+            ),
             "weighted_sum" => Fusion::WeightedSum {
                 weights: parse_weights(weights)?,
             },
@@ -471,6 +526,38 @@ impl PyEngine {
                 )))
             }
         };
+        Ok(())
+    }
+
+    /// 한 축의 값을 2단계 풀의 분포로 고쳐서 융합에 넣는다. 값 기반 융합에서만 쓴다.
+    ///
+    /// `method` 는 `"min_max"`, `"floor_max"`, `"z_score"`, `"three_sigma"` 중 하나다.
+    /// `"floor_max"` 는 그 축의 이론적 최솟값 `floor` 를 함께 받는다. `scale="unbounded"` 인
+    /// 축도 이렇게 고치면 `"weighted_sum"` 과 `"max"` 에 넣을 수 있다.
+    #[pyo3(signature = (axis, method, *, floor=None))]
+    fn normalize_in_pool(&mut self, axis: &str, method: &str, floor: Option<f32>) -> PyResult<()> {
+        let norm = match (method, floor) {
+            ("min_max", None) => PoolNorm::MinMax,
+            ("z_score", None) => PoolNorm::ZScore,
+            ("three_sigma", None) => PoolNorm::ThreeSigma,
+            ("floor_max", Some(floor)) => PoolNorm::FloorMax { floor },
+            ("floor_max", None) => {
+                return Err(PyValueError::new_err(
+                    "method='floor_max' 는 floor 를 함께 받아야 한다",
+                ))
+            }
+            ("min_max" | "z_score" | "three_sigma", Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "floor 는 method='floor_max' 에서만 쓴다",
+                ))
+            }
+            (other, _) => {
+                return Err(PyValueError::new_err(format!(
+                    "풀 정규화는 'min_max', 'floor_max', 'z_score', 'three_sigma' 중 하나여야 한다. 받은 값 '{other}'"
+                )))
+            }
+        };
+        self.pool_norms.push((axis.to_string(), norm));
         Ok(())
     }
 
@@ -522,6 +609,21 @@ impl PyEngine {
         });
     }
 
+    /// 그룹 할당량. 후보의 `groups[key]` 값마다 최소 개수를 둔다.
+    ///
+    /// `minimums` 는 `{"그룹값": 하한}` 사전이거나 `[("그룹값", 하한)]` 목록이다. 할당량이
+    /// 하나뿐이고 `require_at_least` 와 `budget_tokens` 를 함께 쓰지 않으면 교체 없이
+    /// 처음부터 하한을 지키며 고르고, 결과의 `exact` 가 유지된다.
+    #[pyo3(signature = (key, minimums, *, id=None))]
+    fn quota(&mut self, key: &str, minimums: &Bound<'_, PyAny>, id: Option<&str>) -> PyResult<()> {
+        self.quotas.push(QuotaSpec {
+            key: key.to_string(),
+            id: id.unwrap_or(key).to_string(),
+            minimums: parse_minimums(minimums)?,
+        });
+        Ok(())
+    }
+
     /// 한 축의 점수가 문턱 미만인 후보를 1단계에서 걸러 낸다.
     #[pyo3(signature = (axis, min, *, id=None))]
     fn unary_min(&mut self, axis: &str, min: f32, id: Option<&str>) {
@@ -549,9 +651,26 @@ impl PyEngine {
         self.budget = Budget::Tokens { max };
     }
 
-    /// 1단계 절단에 쓸 승인 채점기를 지정한다.
+    /// 배낭형 예산에서 더 비싸고 더 좋은 탐색(1-Guess Greedy+)을 켜거나 끈다.
+    ///
+    /// `budget_tokens` 와 함께 쓴다. 보장 계수가 0.5 에서 약 0.6174 로 오르고, 평가 횟수는
+    /// 풀 크기의 제곱에 비례해 는다.
+    #[pyo3(signature = (on=true))]
+    fn knapsack_one_guess(&mut self, on: bool) {
+        self.one_guess = on;
+    }
+
+    /// 1단계 절단에 쓸 승인 채점기 하나를 지정한다.
     fn admission(&mut self, axis: &str) {
-        self.admission = Some(axis.to_string());
+        self.admission = Some(AdmissionPolicy::Scorer(ScorerId::new(axis)));
+    }
+
+    /// 1단계 절단 정책을 고른다. `"per_axis"`, `"first_cheap"`, `"streaming_fusion"`, `"all"`.
+    ///
+    /// 고르지 않으면 순위 융합은 `"per_axis"`, 값 기반 융합은 `"streaming_fusion"` 이다.
+    fn admission_policy(&mut self, policy: &str) -> PyResult<()> {
+        self.admission = Some(parse_admission(policy)?);
+        Ok(())
     }
 
     /// 1단계 풀 배수. `M = K * multiplier` 다.
@@ -627,6 +746,7 @@ impl PyEngine {
             .iter()
             .map(|g| g.key.clone())
             .chain(self.requires.iter().map(|r| r.key.clone()))
+            .chain(self.quotas.iter().map(|q| q.key.clone()))
             .collect();
 
         let mut engine: CoreEngine<PyCandidate> = CoreEngine::new()
@@ -637,11 +757,17 @@ impl PyEngine {
             .rejections(self.rejections)
             .min_fit(self.min_fit);
 
+        if self.one_guess {
+            engine = engine.knapsack_one_guess(true);
+        }
+        for (axis, norm) in &self.pool_norms {
+            engine = engine.normalize_in_pool(ScorerId::new(axis.clone()), *norm);
+        }
         if let Some(t) = self.threshold {
             engine = engine.threshold(t);
         }
         if let Some(a) = &self.admission {
-            engine = engine.admission(a.as_str());
+            engine = engine.admission_policy(a.clone());
         }
         if self.budget.is_knapsack() {
             engine = engine.cost(|c: &PyCandidate| c.cost);
@@ -702,6 +828,18 @@ impl PyEngine {
                 r.id.as_str(),
                 r.n,
                 move |c: &PyCandidate| c.groups[slot].as_deref() == Some(want.as_str()),
+            ));
+        }
+        for (offset, q) in self.quotas.iter().enumerate() {
+            let slot = self.groups.len() + self.requires.len() + offset;
+            let labels: Vec<String> = q.minimums.iter().map(|(v, _)| v.clone()).collect();
+            engine = engine.quota(GroupQuota::with_classifier(
+                q.id.as_str(),
+                q.minimums.clone(),
+                move |c: &PyCandidate| {
+                    let v = c.groups[slot].as_deref()?;
+                    labels.iter().position(|l| l == v)
+                },
             ));
         }
 
@@ -787,6 +925,12 @@ impl Reader<'_> {
         let id_obj = dict
             .get_item("id")?
             .ok_or_else(|| PyValueError::new_err("후보에 'id' 가 없다"))?;
+        // bool 은 파이썬에서 int 의 하위 형이라 그대로 두면 True 가 1 로 읽힌다.
+        if id_obj.is_instance_of::<pyo3::types::PyBool>() {
+            return Err(PyValueError::new_err(
+                "후보 'id' 는 bool 일 수 없다. 정수나 문자열을 쓴다",
+            ));
+        }
         let id = if let Ok(n) = id_obj.extract::<u64>() {
             CandidateId::Num(n)
         } else {
@@ -961,10 +1105,13 @@ pub struct PyOutcome {
     /// 사유별 탈락 개수. 보관 정책과 무관하게 언제나 정확하다.
     #[pyo3(get)]
     rejected_counts: Py<PyDict>,
-    /// 선택의 성질. `exact`, `guarantee`, `pool_size`, `pool_exhausted`, `cut_margin`.
+    /// 선택의 성질. `exact`, `guarantee`, `basis`, `scope`, `assumptions`,
+    /// `certified_ratio`, `branch`, `pool_size`, `pool_exhausted`, `cut_margin`,
+    /// `cut_margin_state`.
     #[pyo3(get)]
     selection: Py<PyDict>,
-    /// 실행 기록. 입력 수, 풀 크기, 승인 채점기, 채점기별 호출 횟수, 예산 근거.
+    /// 실행 기록. 입력 수, 풀 크기, 절단 정책과 승인 채점기, 예약 자리로 남은 수,
+    /// 채점기별 호출 횟수, 예산 근거.
     #[pyo3(get)]
     trace: Py<PyDict>,
 }
@@ -1031,13 +1178,32 @@ impl PyOutcome {
                 let (kind, value) = match t.input {
                     FusionInput::Value(v) => ("value", Some(v)),
                     FusionInput::Rank(n) => ("rank", Some(n as f32)),
+                    FusionInput::TiedRank { first, last } => {
+                        d.set_item("rank_last", last)?;
+                        ("tied_rank", Some(first as f32))
+                    }
+                    FusionInput::Normalized {
+                        raw,
+                        value,
+                        method,
+                        imputed,
+                    } => {
+                        d.set_item("raw", raw)?;
+                        d.set_item("method", method.name())?;
+                        d.set_item("imputed", imputed)?;
+                        ("normalized", Some(value))
+                    }
                     FusionInput::Imputed(v) => ("imputed", Some(v)),
                     FusionInput::Skipped => ("skipped", None),
+                    // 새 입력 종류가 생기면 값 없이 이름만 알린다.
+                    #[allow(unreachable_patterns)]
+                    _ => ("unknown", None),
                 };
                 d.set_item("input", kind)?;
                 d.set_item("value", value)?;
                 d.set_item("weight", t.weight)?;
                 d.set_item("contribution", t.contribution)?;
+                d.set_item("k", t.k)?;
                 terms.append(d)?;
             }
             fusion.set_item("terms", terms)?;
@@ -1091,7 +1257,19 @@ impl PyOutcome {
         selection.set_item("guarantee", out.selection.guarantee)?;
         selection.set_item("pool_size", out.selection.pool_size)?;
         selection.set_item("pool_exhausted", out.selection.pool_exhausted)?;
-        selection.set_item("cut_margin", out.selection.cut_margin)?;
+        selection.set_item("cut_margin", out.selection.cut_margin.value())?;
+        selection.set_item("cut_margin_state", out.selection.cut_margin.name())?;
+        selection.set_item("basis", out.selection.basis.name())?;
+        selection.set_item("scope", out.selection.scope.name())?;
+        selection.set_item("certified_ratio", out.selection.certified_ratio)?;
+        selection.set_item("branch", out.selection.branch.map(|b| b.name()))?;
+        let assumptions = PyDict::new(py);
+        let a = out.selection.assumptions;
+        assumptions.set_item("hold", a.hold())?;
+        assumptions.set_item("negative_gain", a.negative_gain)?;
+        assumptions.set_item("non_finite_gain", a.non_finite_gain)?;
+        assumptions.set_item("objective_flagged", a.objective_flagged)?;
+        selection.set_item("assumptions", assumptions)?;
 
         let trace = PyDict::new(py);
         trace.set_item("input_count", out.trace.input_count)?;
@@ -1100,6 +1278,9 @@ impl PyOutcome {
             "admission_scorer",
             out.trace.admission_scorer.map(|s| s.to_string()),
         )?;
+        trace.set_item("admission_policy", out.trace.admission_policy.name())?;
+        trace.set_item("reserve_admitted", out.trace.reserve_admitted)?;
+        trace.set_item("bound_skipped", out.trace.bound_skipped)?;
         let scorers = PyList::empty(py);
         for (s, axis) in out.trace.scorers.iter().zip(axes) {
             let d = PyDict::new(py);

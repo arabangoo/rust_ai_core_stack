@@ -431,7 +431,9 @@ def test_the_audit_json_carries_the_missing_axis_and_its_policy():
     import json
 
     parsed = json.loads(out.ranked[0].to_json())
-    assert parsed["candidate"] == "doc-3141"
+    # 스키마 2 부터 식별자는 타입과 함께 실린다. 숫자 1 과 문자열 "1" 이 섞이지 않는다.
+    assert parsed["schema_version"] == 2
+    assert parsed["candidate"] == {"type": "text", "value": "doc-3141"}
     assert parsed["scores"]["a"] == pytest.approx(0.94)
     assert parsed["scores"]["b"] is None
     assert parsed["missing_policy"] == "skip"
@@ -516,3 +518,158 @@ def test_an_unknown_axis_in_unary_min_is_an_error():
     e.unary_min("ghost", 0.5)
     with pytest.raises(ValueError, match="ghost"):
         e.run([doc(1, 0.5)])
+
+
+def test_a_bool_id_is_an_error():
+    with pytest.raises(ValueError, match="bool"):
+        simple_engine().run([{"id": True, "scores": {"similarity": 0.5}}])
+
+
+# ── 0.2 판 표면 ───────────────────────────────────────────────────
+
+
+def test_a_quota_keeps_the_exact_claim():
+    e = rmre.Engine()
+    e.scorer("similarity")
+    e.fuse("weighted_sum")
+    e.quota("source", {"news": 1})
+    e.budget_top_k(2)
+    out = e.run([doc(1, 0.9), doc(2, 0.8), doc(3, 0.1, "news")])
+
+    assert sorted(r.id for r in out.ranked) == ["1", "3"]
+    # 교체 없이 하한을 지키며 골랐으므로 정확성 선언이 남는다.
+    assert out.selection["exact"] is True
+    assert out.selection["basis"] == "fair_matroid"
+    assert out.selection["certified_ratio"] == 1.0
+
+
+def test_a_quota_whose_minimums_exceed_k_raises():
+    e = rmre.Engine()
+    e.scorer("similarity")
+    e.fuse("weighted_sum")
+    e.quota("source", [("news", 1), ("arxiv", 2)])
+    e.budget_top_k(2)
+    with pytest.raises(rmre.EngineError, match="요구 조건"):
+        e.run([doc(1, 0.9), doc(2, 0.8), doc(3, 0.1, "news")])
+
+
+def test_rrf_accepts_weights_and_reports_tied_ranks():
+    e = rmre.Engine()
+    e.scorer("similarity")
+    e.fuse("rrf", weights={"similarity": 2.0})
+    e.budget_top_k(3)
+    out = e.run([doc(1, 0.5), doc(2, 0.5), doc(3, 0.1)])
+
+    tied = [r for r in out.ranked if r.id in ("1", "2")]
+    assert tied[0].fused == tied[1].fused
+    term = tied[0].fusion["terms"][0]
+    assert term["input"] == "tied_rank"
+    assert term["value"] == 1.0 and term["rank_last"] == 2
+    assert term["weight"] == 2.0
+    mean = (1 / 61 + 1 / 62) / 2
+    assert tied[0].fused == pytest.approx(2.0 * mean, abs=1e-7)
+
+
+def test_the_admission_policy_is_selectable_and_recorded():
+    e = rmre.Engine()
+    e.scorer("similarity")
+    e.fuse("rrf")
+    e.budget_top_k(2)
+    out = e.run([doc(i, i / 10) for i in range(5)])
+    assert out.trace["admission_policy"] == "per_axis"
+    assert out.trace["reserve_admitted"] == 0
+
+    e.admission_policy("all")
+    out = e.run([doc(i, i / 10) for i in range(5)])
+    assert out.trace["admission_policy"] == "all"
+    assert out.selection["scope"] == "full_input"
+
+    with pytest.raises(ValueError, match="per_axis"):
+        e.admission_policy("everything")
+
+
+def test_the_selection_reports_basis_and_assumptions():
+    out = simple_engine(2).run([doc(i, i / 10) for i in range(5)])
+    sel = out.selection
+    assert sel["assumptions"]["hold"] is True
+    assert sel["cut_margin_state"] == "margin"
+    assert sel["branch"] is None
+    assert sel["basis"] == "modular_matroid"
+
+
+def test_each_axis_can_have_its_own_rrf_k():
+    e = rmre.Engine()
+    e.scorer("similarity")
+    e.scorer("cross")
+    e.fuse("rrf", axis_k={"cross": 10})
+    e.budget_top_k(2)
+    out = e.run([doc(1, 0.9, cross=0.1), doc(2, 0.5, cross=0.8), doc(3, 0.1, cross=0.5)])
+
+    for r in out.ranked:
+        sim, cross = r.fusion["terms"]
+        assert sim["k"] == 60.0 and cross["k"] == 10.0
+        assert cross["contribution"] == pytest.approx(1 / (10 + cross["value"]), abs=1e-7)
+
+    with pytest.raises(ValueError):
+        e.fuse("weighted_sum", axis_k={"cross": 10})
+
+
+def test_an_unbounded_axis_is_normalized_in_the_pool():
+    e = rmre.Engine()
+    e.scorer("similarity")
+    e.scorer("cross", scale="unbounded")
+    e.fuse("weighted_sum")
+    e.budget_top_k(3)
+    docs = [doc(1, 0.9, cross=-4.0), doc(2, 0.5, cross=6.0), doc(3, 0.1, cross=1.0)]
+    with pytest.raises(ValueError):
+        e.run(docs)
+
+    e.normalize_in_pool("cross", "min_max")
+    out = e.run(docs)
+    assert out.trace["admission_policy"] == "per_axis"
+    by_id = {r.id: r.fusion["terms"][1] for r in out.ranked}
+    assert by_id["2"]["input"] == "normalized" and by_id["2"]["method"] == "min_max"
+    assert by_id["2"]["raw"] == 6.0 and by_id["2"]["value"] == 1.0
+    assert by_id["1"]["value"] == 0.0
+    assert by_id["3"]["value"] == pytest.approx(0.5)
+    assert '"kind":"normalized"' in out.ranked[0].to_json()
+
+    with pytest.raises(ValueError):
+        e.normalize_in_pool("cross", "bogus")
+    with pytest.raises(ValueError):
+        e.normalize_in_pool("cross", "floor_max")
+    with pytest.raises(ValueError):
+        e.normalize_in_pool("cross", "z_score", floor=0.0)
+
+
+def test_one_guess_knapsack_reports_its_factor_and_never_does_worse():
+    docs = [
+        doc(1, 0.9, cost=6, cover=["a", "b", "c"]),
+        doc(2, 0.5, cost=3, cover=["a"]),
+        doc(3, 0.5, cost=3, cover=["d"]),
+        doc(4, 0.3, cost=1, cover=["b"]),
+    ]
+
+    def run(one_guess):
+        e = rmre.Engine()
+        e.scorer("similarity")
+        e.fuse("weighted_sum")
+        e.coverage_objective()
+        e.budget_tokens(7)
+        if one_guess:
+            e.knapsack_one_guess()
+        return e.run(docs)
+
+    plain, guess = run(False), run(True)
+    assert plain.selection["guarantee"] == pytest.approx(0.5)
+    assert guess.selection["guarantee"] == pytest.approx(0.6174)
+    assert guess.selection["basis"] == "knapsack_one_guess"
+    assert sum(r.candidate["cost"] for r in guess.ranked) <= 7
+    assert guess.trace["bound_skipped"] == 0
+
+    e = rmre.Engine()
+    e.scorer("similarity")
+    e.budget_top_k(2)
+    e.knapsack_one_guess()
+    with pytest.raises(ValueError):
+        e.run(docs)

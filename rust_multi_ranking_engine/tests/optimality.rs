@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use common::{relevance, Doc, Unit};
 use rust_multi_ranking_engine::{
-    constraint, Budget, Coverage, Engine, Fusion, Outcome, GUARANTEE_CARDINALITY,
+    constraint, Budget, Coverage, CutMargin, Engine, Fusion, Outcome, GUARANTEE_CARDINALITY,
     GUARANTEE_KNAPSACK_MODULAR, GUARANTEE_KNAPSACK_SUBMODULAR, GUARANTEE_MATROID,
 };
 
@@ -240,7 +240,7 @@ fn the_cut_margin_reports_a_knife_edge() {
         .run(docs)
         .unwrap();
 
-    let margin = out.selection.cut_margin.expect("남은 후보가 있다");
+    let margin = out.selection.cut_margin.value().expect("남은 후보가 있다");
     assert!((0.0..1e-3).contains(&margin), "절단선 여유 {margin}");
 }
 
@@ -256,7 +256,11 @@ fn an_exhausted_pool_says_so() {
 
     assert_eq!(out.ranked.len(), 12);
     assert!(out.selection.pool_exhausted);
-    assert_eq!(out.selection.cut_margin, None, "남은 후보가 없다");
+    assert_eq!(
+        out.selection.cut_margin,
+        CutMargin::NoRunnerUp,
+        "남은 후보가 없다"
+    );
 }
 
 /// 풀 배수가 작으면 1단계가 후보를 자르고 그 사실이 탈락 사유로 남는다.
@@ -299,11 +303,9 @@ fn the_guarantee_constants_match_their_sources() {
     // ModifiedGreedy. 모듈러 + 배낭형.
     assert_eq!(GUARANTEE_KNAPSACK_MODULAR, 0.5);
 
-    // Leskovec et al. (2007). 서브모듈러 + 배낭형, 열거 없는 단순 탐욕.
-    assert!(
-        (GUARANTEE_KNAPSACK_SUBMODULAR - (1.0 - 1.0 / std::f32::consts::E) / 2.0).abs() < 1e-6,
-        "(1 - 1/e)/2 가 아니다: {GUARANTEE_KNAPSACK_SUBMODULAR}"
-    );
+    // Avdiukhin, Yaroslavtsev, Zhou (AISTATS 2020) Thm 1.1. 서브모듈러 + 배낭형, Greedy+Max.
+    // 0.1 판은 두 갈래 비교만 해서 Leskovec 외 (2007) 의 (1 - 1/e)/2 를 실었다.
+    assert_eq!(GUARANTEE_KNAPSACK_SUBMODULAR, 0.5);
 }
 
 /// 열거 변종의 `1 - 1/e` 를 배낭형 계수로 쓰면 안 된다. 이 엔진은 그 알고리즘을 돌리지

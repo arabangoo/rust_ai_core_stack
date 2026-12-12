@@ -1,6 +1,6 @@
 [package]
 name        = "rust_multi_ranking_engine"
-version     = "0.1.0"
+version     = "0.2.0"
 edition     = "2021"
 license     = "Apache-2.0"
 description = "Scale-safe multi-axis score fusion and auditable top-K selection under set constraints. Pure Rust, deterministic, no models."

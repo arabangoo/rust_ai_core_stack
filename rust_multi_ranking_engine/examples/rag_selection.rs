@@ -221,9 +221,16 @@ fn main() {
                               계수를 주지 않는다 -- 근거 없는 숫자를 싣지 않기 위해서다)"
         ),
     }
-    match out.selection.cut_margin {
+    match out.selection.cut_margin.value() {
         Some(m) => println!("  절단선 여유      {m:.4}"),
-        None => println!("  절단선 여유      없음 (마지막 자리를 다툰 후보가 없다)"),
+        None => println!(
+            "  절단선 여유      없음 ({})",
+            out.selection.cut_margin.name()
+        ),
+    }
+    match out.selection.certified_ratio {
+        Some(r) => println!("  인증 비율        {r:.4}  (이번 실행은 최적값의 이 비율 이상이다)"),
+        None => println!("  인증 비율        없음"),
     }
 
     println!();

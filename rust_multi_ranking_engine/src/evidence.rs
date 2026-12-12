@@ -3,14 +3,26 @@
 //! 조용히 사라지는 후보가 없다. 모든 후보는 결과에 들어가거나 사유와 함께 기록되거나
 //! 둘 중 하나다. 중간은 없다. 탈락 사유 출력은 부가 기능이 아니라 이 엔진이 규제
 //! 도메인에서 쓰일 수 있는 최소 요건이다.
+//!
+//! # 감사 JSON 스키마
+//!
+//! 모든 JSON 덩어리의 첫 키는 `schema_version` 이다. 지금 값은 [`AUDIT_SCHEMA_VERSION`] 이다.
+//! 버전 2 부터 후보 식별자는 문자열 하나가 아니라 `{"type":"num","value":"42"}` 또는
+//! `{"type":"text","value":"doc-1"}` 모양이다. 숫자 식별자 `1` 과 문자열 식별자 `"1"` 이
+//! 같은 출력으로 뭉개지지 않게 하려는 것이고, 숫자를 문자열로 싣는 것은 64비트 정수가
+//! 자바스크립트 숫자에서 잘리지 않게 하려는 것이다.
 
 use std::fmt::Write as _;
 
 use crate::budget::BudgetTrace;
 use crate::candidate::CandidateId;
 use crate::constraint::ConstraintId;
+use crate::engine::AdmissionPolicy;
 use crate::fuse::{FusionInput, FusionTrace, MissingPolicy};
 use crate::score::{ScoreSet, ScorerId};
+
+/// 감사 JSON 의 스키마 버전. 0.1 은 1 이었다(필드 없음).
+pub const AUDIT_SCHEMA_VERSION: u32 = 2;
 
 /// 최종 결과 하나. 왜 이 순위인지 재현 가능해야 한다.
 #[derive(Clone, Debug)]
@@ -39,7 +51,8 @@ impl<C> Ranked<C> {
     pub fn to_json(&self, id: &CandidateId) -> String {
         let mut s = String::with_capacity(256);
         s.push('{');
-        write!(s, "\"candidate\":{}", json_string(&id.to_string())).ok();
+        write!(s, "\"schema_version\":{AUDIT_SCHEMA_VERSION}").ok();
+        write!(s, ",\"candidate\":{}", json_candidate(id)).ok();
         write!(s, ",\"rank\":{}", self.rank).ok();
         write!(s, ",\"fused\":{}", json_f32(self.fused)).ok();
 
@@ -81,13 +94,18 @@ impl<C> Ranked<C> {
             }
             write!(
                 s,
-                "{{\"scorer\":{},\"input\":{},\"weight\":{},\"contribution\":{}}}",
+                "{{\"scorer\":{},\"input\":{},\"weight\":{},\"contribution\":{}",
                 json_string(t.scorer.as_str()),
                 json_fusion_input(t.input),
                 json_f32(t.weight),
                 json_f32(t.contribution)
             )
             .ok();
+            // 축이 기본값과 다른 k 를 썼을 때만 싣는다.
+            if let Some(k) = t.k.filter(|k| Some(*k) != self.fusion.k) {
+                write!(s, ",\"k\":{}", json_f32(k)).ok();
+            }
+            s.push('}');
         }
         s.push_str("]}");
 
@@ -121,7 +139,8 @@ impl<C> Rejected<C> {
     pub fn to_json(&self, id: &CandidateId) -> String {
         let mut s = String::with_capacity(128);
         s.push('{');
-        write!(s, "\"candidate\":{}", json_string(&id.to_string())).ok();
+        write!(s, "\"schema_version\":{AUDIT_SCHEMA_VERSION}").ok();
+        write!(s, ",\"candidate\":{}", json_candidate(id)).ok();
         write!(s, ",\"reason\":{}", self.reason.to_json()).ok();
         write!(
             s,
@@ -248,59 +267,289 @@ impl RejectCounts {
     }
 }
 
+/// 마지막 자리를 다툰 두 값의 차와 그 값이 왜 없는지.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum CutMargin {
+    /// 마지막으로 고른 것의 값에서 그 자리를 실제로 다툰 후보 중 가장 높은 값을 뺀 것.
+    Margin(f32),
+    /// 고른 것은 있는데 그 자리를 다툰 후보가 없었다(남은 후보가 없거나 전부 제약에 막힘).
+    NoRunnerUp,
+    /// 배낭형 예산에서 비율 탐욕이 아닌 갈래가 이겼다. 한 줄로 그은 절단선이 없다.
+    NoCutLine,
+    /// 아무것도 고르지 않았다.
+    NothingSelected,
+}
+
+impl CutMargin {
+    /// 차가 있으면 그 값.
+    pub fn value(&self) -> Option<f32> {
+        match self {
+            CutMargin::Margin(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// 감사 출력에 쓰이는 상태 이름.
+    pub fn name(&self) -> &'static str {
+        match self {
+            CutMargin::Margin(_) => "margin",
+            CutMargin::NoRunnerUp => "no_runner_up",
+            CutMargin::NoCutLine => "no_cut_line",
+            CutMargin::NothingSelected => "nothing_selected",
+        }
+    }
+}
+
+/// 보장 계수가 어느 정리에서 왔는가.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum GuaranteeBasis {
+    /// 근거가 없다. `exact` 는 거짓이고 `guarantee` 는 `None` 이다.
+    None,
+    /// 모듈러 목적함수와 매트로이드 하나 이하에서 탐욕이 정확하다(매트로이드 탐욕 정리).
+    ModularMatroid,
+    /// 그룹 할당량을 확장 가능 매트로이드로 다뤘다. El Halabi, Mitrović, Norouzi-Fard,
+    /// Tardos, Tarnawski, Fair Submodular Maximization in Streaming and Distributed
+    /// Settings, NeurIPS 2020, Lemma 4.1. 모듈러면 정확, 서브모듈러면 `1/2`.
+    FairMatroid,
+    /// 서브모듈러와 개수 제한. Nemhauser, Wolsey, Fisher (1978). `1 - 1/e`.
+    Cardinality,
+    /// 매트로이드 `p` 개의 교집합. Fisher, Nemhauser, Wolsey (1978). 모듈러 `1/p`,
+    /// 서브모듈러 `1/(p+1)`.
+    MatroidIntersection,
+    /// 배낭형 예산 하나와 Greedy+Max. Avdiukhin, Yaroslavtsev, Zhou, "Bring Your Own
+    /// Greedy"+Max, AISTATS 2020, Theorem 1.1. 단조 서브모듈러에서 `1/2`.
+    KnapsackGreedyPlusMax,
+    /// 배낭형 예산 하나와 1-Guess Greedy+. Feldman, Nutov, Shoham, Practical Budgeted
+    /// Submodular Maximization(arXiv:2007.04937), Theorem 2. 단조 서브모듈러에서
+    /// `(3 - ln 4) / (4 - ln 4)`, 약 0.6174.
+    KnapsackOneGuess,
+}
+
+impl GuaranteeBasis {
+    /// 감사 출력에 쓰이는 이름.
+    pub fn name(&self) -> &'static str {
+        match self {
+            GuaranteeBasis::None => "none",
+            GuaranteeBasis::ModularMatroid => "modular_matroid",
+            GuaranteeBasis::FairMatroid => "fair_matroid",
+            GuaranteeBasis::Cardinality => "cardinality",
+            GuaranteeBasis::MatroidIntersection => "matroid_intersection",
+            GuaranteeBasis::KnapsackGreedyPlusMax => "knapsack_greedy_plus_max",
+            GuaranteeBasis::KnapsackOneGuess => "knapsack_one_guess",
+        }
+    }
+}
+
+/// 보장이 어느 범위에서 성립하는가.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum GuaranteeScope {
+    /// 1단계가 아무것도 밀어내지 않았다. 풀이 곧 단항 제약을 통과한 입력 전체다.
+    FullInput,
+    /// 1단계가 후보를 밀어냈다. 최적성과 계수는 풀 위에서만 성립한다.
+    Pool,
+}
+
+impl GuaranteeScope {
+    /// 감사 출력에 쓰이는 이름.
+    pub fn name(&self) -> &'static str {
+        match self {
+            GuaranteeScope::FullInput => "full_input",
+            GuaranteeScope::Pool => "pool",
+        }
+    }
+}
+
+/// 배낭형 예산에서 어느 갈래가 이겼는가.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
+pub enum KnapsackBranch {
+    /// 비용 대비 이득 탐욕.
+    Ratio,
+    /// 비용을 무시한 이득 탐욕.
+    Gain,
+    /// 혼자 예산에 들어가는 것 중 이득이 가장 큰 하나.
+    Single,
+    /// 비율 탐욕의 중간 해 하나에 들어가는 것 중 이득이 가장 큰 하나를 붙인 것.
+    GreedyPlusMax,
+    /// 후보 하나를 먼저 넣고 Greedy+ 를 돌린 것. 시작 후보를 바꿔 가며 가장 좋은 것을 썼다.
+    OneGuess,
+}
+
+impl KnapsackBranch {
+    /// 감사 출력에 쓰이는 이름.
+    pub fn name(&self) -> &'static str {
+        match self {
+            KnapsackBranch::Ratio => "ratio",
+            KnapsackBranch::Gain => "gain",
+            KnapsackBranch::Single => "single",
+            KnapsackBranch::GreedyPlusMax => "greedy_plus_max",
+            KnapsackBranch::OneGuess => "one_guess",
+        }
+    }
+}
+
+/// 실행 중에 관측한 전제 위반.
+///
+/// 보장 계수는 단조 서브모듈러 함수에서만 성립한다. 엔진은 그 성질을 증명하지 않고
+/// 선언받지만, **계산하면서 본 값이 선언과 어긋나면** 계수를 싣지 않는다. 음수 이득은
+/// 단조성 위반이고 유한하지 않은 이득은 비교 자체가 성립하지 않는다.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AssumptionChecks {
+    /// 음수 이득(융합 점수 + 한계 이득)을 본 횟수.
+    pub negative_gain: u64,
+    /// 유한하지 않은 이득을 본 횟수.
+    pub non_finite_gain: u64,
+    /// 목적함수가 스스로 전제 위반을 알렸는가([`SetObjective::assumptions_hold`](crate::SetObjective::assumptions_hold)).
+    pub objective_flagged: bool,
+}
+
+impl AssumptionChecks {
+    /// 관측한 범위에서 전제가 지켜졌는가.
+    pub fn hold(&self) -> bool {
+        self.negative_gain == 0 && self.non_finite_gain == 0 && !self.objective_flagged
+    }
+}
+
 /// 선택이 어떤 성질을 가졌는가.
 ///
 /// 조용히 부족한 답을 주는 대신 말한다.
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[non_exhaustive]
 pub struct Selection {
     /// 풀 위에서 탐욕이 최적이었는가.
     ///
     /// **엔진이 그렇게 선언받았다는 뜻이지 엔진이 증명했다는 뜻이 아니다.** 사용자가
-    /// 직접 구현한 제약의 `is_matroid` 선언을 그대로 믿는다. 그리고 이 값은 어디까지나
-    /// **풀 위에서**의 최적성이다. 1단계가 후보를 잘랐으면 전체 입력에 대한 최적성은
-    /// 여전히 보장되지 않는다 -- 그쪽 신호는 `pool_size` 와 `pool_exhausted` 다.
+    /// 직접 구현한 제약의 `is_matroid` 선언을 그대로 믿는다. 범위는 [`scope`](Self::scope) 가 말한다.
     pub exact: bool,
     /// 근사 보장 계수. `exact` 가 거짓일 때만 값이 있다.
     ///
-    /// | 목적함수 | 제약 | 계수 |
-    /// | --- | --- | --- |
-    /// | 모듈러 | 매트로이드 1개 이하 | 정확 (`exact = true`) |
-    /// | 모듈러 | 매트로이드 `p` 개 | `1/p` |
-    /// | 모듈러 | `Budget::Tokens`만 | `0.5` |
-    /// | 서브모듈러 | 개수 제한만 | `1 - 1/e` (약 0.632) |
-    /// | 서브모듈러 | 매트로이드 1개 | `0.5` |
-    /// | 서브모듈러 | 매트로이드 `p` 개 | `1/(p+1)` |
-    /// | 서브모듈러 | `Budget::Tokens`만 | `(1 - 1/e)/2` (약 0.316) |
+    /// | 목적함수 | 제약 | 계수 | 근거 |
+    /// | --- | --- | --- | --- |
+    /// | 모듈러 | 매트로이드 1개 이하 | 정확 (`exact = true`) | 매트로이드 탐욕 |
+    /// | 모듈러 | 그룹 할당량 1개, 다른 제약 없음 | 정확 (`exact = true`) | El Halabi 외 2020 |
+    /// | 모듈러 | 매트로이드 `p` 개(할당량 포함) | `1/p` | Fisher 외 1978 |
+    /// | 모듈러 | `Budget::Tokens`만 | `0.5` | Greedy+Max |
+    /// | 서브모듈러 | 개수 제한만 | `1 - 1/e` (약 0.632) | Nemhauser 외 1978 |
+    /// | 서브모듈러 | 매트로이드 1개(할당량 포함) | `0.5` | Fisher 외 1978 |
+    /// | 서브모듈러 | 매트로이드 `p` 개 | `1/(p+1)` | Fisher 외 1978 |
+    /// | 서브모듈러 | `Budget::Tokens`만 | `0.5` | Avdiukhin 외 2020 |
+    /// | 모듈러, 서브모듈러 | `Budget::Tokens`만, `knapsack_one_guess` 를 켬 | 약 `0.6174` | Feldman 외 2020 |
     ///
     /// 위 표에 없는 조합(일반 비매트로이드 제약, 매트로이드와 배낭형의 혼합,
-    /// 서브모듈러라고 선언되지 않은 목적함수)에는 계수를 주지 않는다. 근거 없는
-    /// 숫자를 결과에 싣지 않기 위해서다.
+    /// 서브모듈러라고 선언되지 않은 목적함수, 술어 하한을 교체로 채운 경우)에는 계수를
+    /// 주지 않는다. 실행 중 전제 위반을 관측해도([`assumptions`](Self::assumptions)) 주지 않는다.
     /// `CostBudget`을 일반 집합 제약으로 등록한 경우에도 계수를 주지 않는다.
-    /// 배낭 보장은 비용 전용 탐색을 실행하는 `Budget::Tokens`에만 적용된다.
     pub guarantee: Option<f32>,
+    /// 계수 또는 정확성 선언의 근거.
+    pub basis: GuaranteeBasis,
+    /// 선언이 성립하는 범위.
+    pub scope: GuaranteeScope,
+    /// 실행 중에 관측한 전제 위반.
+    pub assumptions: AssumptionChecks,
+    /// 이번 실행의 인증 비율. `값 / 최적값의 상한` 이고, 실제 근사 비율은 이 값 이상이다.
+    ///
+    /// 상한은 단조 서브모듈러 성질에서 나온다. 개수 예산이면 탐욕의 중간 해 `S` 마다
+    /// `f(S) + 선택 밖 후보의 한계 이득 상위 K 개 합` 을, 배낭형이면 `f(S) + 한계 이득을
+    /// 밀도순으로 채운 분수 배낭` 을 계산해 가장 작은 것을 쓴다. 다른 집합 제약은 상한을
+    /// 느슨하게 할 뿐 틀리게 하지 않는다. `exact` 가 참이면 1.0 이다.
+    ///
+    /// 목적함수가 서브모듈러로 선언되지 않았거나 전제 위반을 관측했으면 `None` 이다.
+    /// 범위는 [`scope`](Self::scope) 와 같다.
+    pub certified_ratio: Option<f32>,
+    /// 배낭형 예산에서 이긴 갈래. 개수 예산이면 `None`.
+    pub branch: Option<KnapsackBranch>,
+    /// 다양성 문의 판정. 문을 달지 않았으면 `None`.
+    pub diversity: Option<DiversityTrace>,
     /// 1단계가 남긴 풀의 크기.
     pub pool_size: u32,
     /// 풀을 다 쓰고도 K 를 못 채웠다. 참이면 풀 배수를 키워야 한다.
     pub pool_exhausted: bool,
-    /// K 번째 점수에서 K+1 번째 점수를 뺀 값.
+    /// 마지막 자리를 다툰 두 값의 차.
     ///
     /// 거의 0 이면 그 선택은 흔들린다. **34 개를 골랐다는 것과 34 번째와 35 번째가
-    /// 사실상 같았다는 것은 다른 사건이다.** 계산 비용은 사실상 0 이다 -- 이미 정렬된
-    /// 두 값의 차다.
+    /// 사실상 같았다는 것은 다른 사건이다.**
     ///
-    /// K+1 번째는 **그 자리를 실제로 다툰 후보** 중 가장 높은 것이다. 마지막 하나를 뺀
+    /// 비교 대상은 **그 자리를 실제로 다툰 후보** 중 가장 높은 것이다. 마지막 하나를 뺀
     /// 집합을 기준으로 다시 판정하므로, 집합 제약에 막혀 애초에 자리를 다툰 적이 없는
     /// 후보는 여기 들어오지 않는다. 제약에 막힌 쪽의 규모는
     /// [`RejectCounts::set_constraint`] 가 따로 낸다.
     ///
     /// **잣대는 선택기가 실제로 쓴 기준이다.** 개수 예산이면 총 이득(융합 점수 + 목적함수의
-    /// 한계 이득)이고 배낭형이면 비용 대비 이득이다. 융합 점수로만 재면 목적함수가 걸렸을 때
-    /// 음수가 나오는데, 그 숫자는 순서가 뒤집혔다는 뜻이 아니라 잣대가 틀렸다는 뜻이다.
-    ///
-    /// 남은 후보가 없거나, 배낭형에서 단일 최고 항목이 이겨 절단선이라 부를 자리가
-    /// 없었으면 `None` 이다.
-    pub cut_margin: Option<f32>,
+    /// 한계 이득)이고 배낭형이면 비용 대비 이득이다.
+    pub cut_margin: CutMargin,
+}
+
+impl Selection {
+    /// 감사 출력용 JSON 한 덩어리.
+    pub fn to_json(&self) -> String {
+        let mut s = String::with_capacity(256);
+        s.push('{');
+        write!(s, "\"schema_version\":{AUDIT_SCHEMA_VERSION}").ok();
+        write!(s, ",\"exact\":{}", self.exact).ok();
+        write!(s, ",\"guarantee\":{}", json_opt(self.guarantee)).ok();
+        write!(s, ",\"basis\":{}", json_string(self.basis.name())).ok();
+        write!(s, ",\"scope\":{}", json_string(self.scope.name())).ok();
+        write!(
+            s,
+            ",\"assumptions\":{{\"hold\":{},\"negative_gain\":{},\"non_finite_gain\":{},\"objective_flagged\":{}}}",
+            self.assumptions.hold(),
+            self.assumptions.negative_gain,
+            self.assumptions.non_finite_gain,
+            self.assumptions.objective_flagged
+        )
+        .ok();
+        write!(s, ",\"certified_ratio\":{}", json_opt(self.certified_ratio)).ok();
+        match self.branch {
+            Some(b) => write!(s, ",\"branch\":{}", json_string(b.name())).ok(),
+            None => write!(s, ",\"branch\":null").ok(),
+        };
+        match self.diversity {
+            Some(d) => write!(
+                s,
+                ",\"diversity\":{{\"examined\":{},\"effective_distinct\":{},\"required\":{},\"applied\":{}}}",
+                d.examined,
+                json_f32(d.effective_distinct),
+                json_f32(d.required),
+                d.applied
+            )
+            .ok(),
+            None => write!(s, ",\"diversity\":null").ok(),
+        };
+        write!(s, ",\"pool_size\":{}", self.pool_size).ok();
+        write!(s, ",\"pool_exhausted\":{}", self.pool_exhausted).ok();
+        write!(
+            s,
+            ",\"cut_margin\":{{\"state\":{},\"value\":{}}}",
+            json_string(self.cut_margin.name()),
+            json_opt(self.cut_margin.value())
+        )
+        .ok();
+        s.push('}');
+        s
+    }
+}
+
+/// 다양성 문([`DiversityGate`](crate::DiversityGate))의 판정 기록.
+#[derive(Clone, Copy, PartialEq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DiversityTrace {
+    /// 융합 점수 상위 몇 개를 봤는가.
+    pub examined: u32,
+    /// 그것들이 사실상 몇 개의 서로 다른 후보인가(Vendi 점수). 1 이상 `examined` 이하.
+    pub effective_distinct: f32,
+    /// 다양화하지 않으려면 필요했던 수. 필요한 증거 수와 `examined` 중 작은 쪽이다.
+    pub required: f32,
+    /// 목적함수를 썼는가. 거짓이면 이 실행은 융합 점수만으로 골랐다.
+    pub applied: bool,
 }
 
 /// 채점기 하나의 실행 기록.
@@ -313,7 +562,7 @@ pub struct ScorerTrace {
     pub calls: u64,
     /// 값을 못 낸 횟수.
     pub missing: u64,
-    /// 누적 소요 나노초.
+    /// 누적 소요 나노초. 싼 축은 후보 묶음마다 한 번 재므로 묶음을 도는 시간이 함께 든다.
     pub elapsed_nanos: u128,
 }
 
@@ -325,8 +574,16 @@ pub struct RunTrace {
     pub input_count: u64,
     /// 1단계 유계 힙의 크기 상한 M.
     pub pool_capacity: u32,
-    /// 1단계 절단에 쓴 승인 채점기. 값 기반 융합을 스트리밍으로 계산했으면 `None`.
+    /// 1단계 절단에 쓴 승인 채점기. 하나의 축으로 잘랐을 때만 값이 있다. 값 기반 융합을
+    /// 스트리밍으로 계산했거나 축마다 따로 잘랐거나 자르지 않았으면 `None`.
     pub admission_scorer: Option<ScorerId>,
+    /// 1단계가 실제로 쓴 절단 정책. 지정하지 않았으면 엔진이 고른 값이 실린다.
+    pub admission_policy: AdmissionPolicy,
+    /// 주 절단에서는 밀려났지만 요구 조건의 예약 자리 덕분에 풀에 남은 후보 수.
+    pub reserve_admitted: u32,
+    /// 채점기가 낸 상한이 절단선에 못 미쳐 채점하지 않고 떨어뜨린 후보 수.
+    /// [`Scorer::upper_bound`](crate::Scorer::upper_bound) 를 구현한 채점기가 없으면 0 이다.
+    pub bound_skipped: u64,
     /// 채점기별 기록. 등록 순서대로다.
     pub scorers: Vec<ScorerTrace>,
     /// 예산을 어떻게 정했는가. 고정 K 였으면 `None`.
@@ -335,6 +592,7 @@ pub struct RunTrace {
 
 /// 실행 결과 전부.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Outcome<C> {
     /// 골라진 것들. 순위 오름차순이다.
     pub ranked: Vec<Ranked<C>>,
@@ -367,9 +625,35 @@ fn json_fusion_input(input: FusionInput) -> String {
     match input {
         FusionInput::Value(v) => format!("{{\"kind\":\"value\",\"value\":{}}}", json_f32(v)),
         FusionInput::Rank(r) => format!("{{\"kind\":\"rank\",\"rank\":{r}}}"),
+        FusionInput::TiedRank { first, last } => {
+            format!("{{\"kind\":\"tied_rank\",\"first\":{first},\"last\":{last}}}")
+        }
+        FusionInput::Normalized {
+            raw,
+            value,
+            method,
+            imputed,
+        } => format!(
+            "{{\"kind\":\"normalized\",\"value\":{},\"raw\":{},\"method\":\"{}\",\"imputed\":{imputed}}}",
+            json_f32(value),
+            json_f32(raw),
+            method.name()
+        ),
         FusionInput::Imputed(v) => format!("{{\"kind\":\"imputed\",\"value\":{}}}", json_f32(v)),
         FusionInput::Skipped => "{\"kind\":\"skipped\"}".to_string(),
     }
+}
+
+/// 후보 식별자를 타입이 남는 모양으로 낸다.
+fn json_candidate(id: &CandidateId) -> String {
+    match id {
+        CandidateId::Num(v) => format!("{{\"type\":\"num\",\"value\":\"{v}\"}}"),
+        CandidateId::Text(v) => format!("{{\"type\":\"text\",\"value\":{}}}", json_string(v)),
+    }
+}
+
+fn json_opt(v: Option<f32>) -> String {
+    v.map_or_else(|| "null".to_string(), json_f32)
 }
 
 /// 유한하지 않은 값은 JSON 이 표현하지 못하므로 `null` 로 낸다.
@@ -447,17 +731,33 @@ mod tests {
                     input: FusionInput::Rank(1),
                     weight: 1.0,
                     contribution: 0.016_393,
+                    k: Some(60.0),
                 }],
             },
             constraints: vec![ConstraintId::new("max_per_source")],
         };
 
         let json = ranked.to_json(&CandidateId::text("doc-3141"));
-        assert!(json.contains("\"candidate\":\"doc-3141\""));
+        assert!(json.starts_with("{\"schema_version\":2,"));
+        assert!(json.contains("\"candidate\":{\"type\":\"text\",\"value\":\"doc-3141\"}"));
         assert!(json.contains("\"recency\":null"));
         assert!(json.contains("\"missing_policy\":\"skip\""));
         assert!(json.contains("\"method\":\"rrf\""));
         assert!(json.contains("\"max_per_source\":\"pass\""));
+    }
+
+    #[test]
+    fn numeric_and_text_identifiers_do_not_collapse() {
+        assert_eq!(
+            json_candidate(&CandidateId::num(1)),
+            "{\"type\":\"num\",\"value\":\"1\"}"
+        );
+        assert_eq!(
+            json_candidate(&CandidateId::text("1")),
+            "{\"type\":\"text\",\"value\":\"1\"}"
+        );
+        // u64 최댓값도 잘리지 않고 문자열로 그대로 남는다.
+        assert!(json_candidate(&CandidateId::num(u64::MAX)).contains("18446744073709551615"));
     }
 
     #[test]

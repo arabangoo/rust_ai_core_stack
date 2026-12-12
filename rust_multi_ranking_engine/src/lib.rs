@@ -119,15 +119,32 @@
 //! 2. M. L. Fisher, G. L. Nemhauser, L. A. Wolsey, An analysis of approximations for
 //!    maximizing submodular set functions II (1978).
 //!    [`GUARANTEE_MATROID`] = `1/2`. 서브모듈러 + 매트로이드
-//! 3. J. Leskovec et al., Cost-effective outbreak detection in networks, KDD 2007.
-//!    [`GUARANTEE_KNAPSACK_SUBMODULAR`] = `(1 - 1/e)/2`. 서브모듈러 + 배낭형
-//! 4. G. V. Cormack et al., Reciprocal Rank Fusion outperforms Condorcet and individual
+//! 3. D. Avdiukhin, G. Yaroslavtsev, S. Zhou, "Bring Your Own Greedy"+Max: Near-Optimal
+//!    1/2-Approximations for Submodular Knapsack, AISTATS 2020 (arXiv:1910.05646), Thm 1.1.
+//!    [`GUARANTEE_KNAPSACK_SUBMODULAR`] = `1/2`. 서브모듈러 + 배낭형. 탐욕의 중간 해마다
+//!    가장 좋은 항목 하나를 붙여 본 최댓값을 함께 비교한다(Greedy+Max)
+//! 4. M. El Halabi, S. Mitrović, A. Norouzi-Fard, J. Tardos, J. Tarnawski, Fairness in
+//!    Streaming Submodular Maximization: Algorithms and Hardness, NeurIPS 2020, Lemma 4.1.
+//!    그룹 하한과 개수 상한을 함께 채울 수 있는 집합족이 매트로이드라는 결과.
+//!    [`Engine::quota`] 의 확장 가능 탐욕
+//! 5. G. V. Cormack et al., Reciprocal Rank Fusion outperforms Condorcet and individual
 //!    Rank Learning Methods, SIGIR 2009. [`Fusion::Rrf`] 와 관례 상수 `k = 60`
-//! 5. A. Clauset, C. R. Shalizi, M. E. J. Newman, Power-law distributions in empirical
+//! 6. A. Clauset, C. R. Shalizi, M. E. J. Newman, Power-law distributions in empirical
 //!    data (2009). [`Budget::TailMass`] 의 적합도 검정
+//! 7. S. Bruch, S. Gai, A. Ingber, An Analysis of Fusion Functions for Hybrid Retrieval,
+//!    ACM TOIS 2023 (arXiv:2210.11934). 축별 `k` 와 풀 정규화의 근거.
+//! 8. M. Feldman, Z. Nutov, E. Shoham, Practical Budgeted Submodular Maximization
+//!    (arXiv:2007.04937). [`GUARANTEE_KNAPSACK_ONE_GUESS`], Theorem 2
+//! 9. B. Zhang, J. Jia, F. Zhu, Covering the Unseen (arXiv:2606.29328, 2026 프리프린트).
+//!    [`FacilityLocation`] 의 단조 서브모듈러 성질
+//! 10. G. Brouillette et al., Finding the Right Balance (arXiv:2610.09412, 2026 프리프린트)와
+//!     D. Friedman, A. B. Dieng, The Vendi Score (arXiv:2210.02410). [`DiversityGate`]
 //!
 //! [`GUARANTEE_KNAPSACK_MODULAR`] = `1/2` 만 예외다. 비율 탐욕과 최고가 단일 항목 중
 //! 나은 쪽(ModifiedGreedy)의 표준 결과라 특정 논문 하나로 귀속시키지 않았다.
+//!
+//! 0.1 판은 배낭형 서브모듈러 계수를 Leskovec 외 KDD 2007 의 `(1 - 1/e)/2` 로 실었다.
+//! 그 결과는 두 갈래 중 나은 쪽에 대한 것이고, 0.2 판은 Greedy+Max 를 돌려 `1/2` 를 쓴다.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -150,23 +167,25 @@ mod python;
 pub use budget::{tail_mass, Budget, BudgetTrace, FallbackReason, DEFAULT_MIN_FIT};
 pub use candidate::{Candidate, CandidateId};
 pub use constraint::{
-    ConstraintId, CostBudget, MaxPerGroup, MaxTotal, Predicate, Requirement, SetConstraint,
-    UnaryConstraint,
+    ConstraintId, CostBudget, GroupQuota, MaxPerGroup, MaxTotal, Predicate, Requirement,
+    SetConstraint, UnaryConstraint,
 };
-pub use engine::{Engine, DEFAULT_POOL_MULTIPLIER};
+pub use engine::{AdmissionPolicy, Engine, DEFAULT_POOL_MULTIPLIER};
 pub use error::{Error, Result};
 pub use evidence::{
+    AssumptionChecks, CutMargin, DiversityTrace, GuaranteeBasis, GuaranteeScope, KnapsackBranch,
     Outcome, Ranked, RejectCounts, RejectReason, Rejected, Rejections, RunTrace, ScorerTrace,
-    Selection,
+    Selection, AUDIT_SCHEMA_VERSION,
 };
 pub use fuse::{
-    Fusion, FusionInput, FusionMethod, FusionTerm, FusionTrace, MissingPolicy, DEFAULT_RRF_K,
+    Fusion, FusionInput, FusionMethod, FusionTerm, FusionTrace, MissingPolicy, PoolNorm,
+    DEFAULT_RRF_K,
 };
-pub use objective::{Coverage, SetObjective};
+pub use objective::{Coverage, DiversityGate, FacilityLocation, SetObjective};
 pub use score::{
     Normalized, Normalizer, ScoreScale, ScoreSet, Scorer, ScorerCost, ScorerExt, ScorerId,
 };
 pub use select::{
-    GUARANTEE_CARDINALITY, GUARANTEE_KNAPSACK_MODULAR, GUARANTEE_KNAPSACK_SUBMODULAR,
-    GUARANTEE_MATROID,
+    GUARANTEE_CARDINALITY, GUARANTEE_KNAPSACK_MODULAR, GUARANTEE_KNAPSACK_ONE_GUESS,
+    GUARANTEE_KNAPSACK_SUBMODULAR, GUARANTEE_MATROID,
 };

@@ -116,7 +116,7 @@ fn engine(docs: Vec<Doc>, k: f32) -> Engine<Doc> {
         .scorer(Source(0))
         .scorer(Source(1))
         .scorer(Source(2))
-        .fuse(Fusion::Rrf { k })
+        .fuse(Fusion::rrf_with_k(k))
         // 어느 소스에도 못 든 문서가 1단계에서 잘리지 않도록 풀을 넉넉히 잡는다.
         .pool_multiplier(64)
 }
