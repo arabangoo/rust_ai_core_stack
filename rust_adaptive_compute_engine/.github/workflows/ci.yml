@@ -1,0 +1,99 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # 러너에 GPU가 없으면 엔진이 CPU만 쓰는 경로를 시험한다.
+      - run: cargo test --locked
+      - run: cargo test --locked --no-default-features
+      # 러너의 CPU가 무엇이든 낮은 단계의 커널까지 모두 시험한다.
+      - run: cargo test --locked --no-default-features
+        env:
+          ACE_SIMD: avx2
+      - run: cargo test --locked --no-default-features
+        env:
+          ACE_SIMD: portable
+      # 셰이더 최적화는 릴리스 빌드에서만 켜진다. 그때만 틀리는 드라이버가 있었다.
+      - run: cargo test --locked --release
+
+  # GPU가 없는 러너에서 소프트웨어 Vulkan으로 GPU 경로를 실제로 실행한다.
+  gpu-path:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      # 소프트웨어 GPU에서 무엇이 더 빠른지와 관계없이 두 종류의 커널을 모두 시험한다.
+      - run: cargo test --locked --release
+        env:
+          ACE_ALLOW_SOFTWARE: 1
+          ACE_REQUIRE_GPU: 1
+          ACE_GPU_INTEGER: 1
+      - run: cargo test --locked --release
+        env:
+          ACE_ALLOW_SOFTWARE: 1
+          ACE_REQUIRE_GPU: 1
+          ACE_GPU_INTEGER: 0
+
+  # 휠을 설치해 파이썬에서 부르고, 시험용 자식 프로세스까지 소프트웨어 Vulkan으로 실제로 띄운다.
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: python -m pip install .
+      - run: python tests/test_python_binding.py
+        env:
+          ACE_ALLOW_SOFTWARE: 1
+          ACE_REQUIRE_GPU: 1
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets
+      - run: cargo clippy --locked --all-targets --no-default-features
+      - run: cargo clippy --locked --features python
+      - run: cargo doc --locked --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked
+      - run: cargo check --locked --features python

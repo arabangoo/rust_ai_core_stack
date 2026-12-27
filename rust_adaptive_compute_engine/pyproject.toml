@@ -1,0 +1,28 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rust_adaptive_compute_engine"
+description = "Runs one computation on the CPU, the GPU, or both, whichever is fastest on this machine. Rust core with integer and f32 kernels, causal attention, and safe GPU probing."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+keywords = ["gpu", "heterogeneous", "inference", "quantization", "wgpu"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["numpy>=1.21"]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/arabangoo/rust_adaptive_compute_engine"
+Changelog = "https://github.com/arabangoo/rust_adaptive_compute_engine/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+module-name = "rust_adaptive_compute_engine"
+features = ["python"]
